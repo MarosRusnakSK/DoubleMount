@@ -1,13 +1,14 @@
-﻿// TODO fill in this information for your driver, then remove this line!
+﻿// ASCOM Telescope hardware class for DoubleMount
 //
-// ASCOM Telescope hardware class for DoubleMount
+// Description:	 ASCOM Telescope driver to handle 2 mounts as one virtual mount
+//               It is assumed to have a second mount mounted on top of the first one
+//               First mount os moved to "pole" of the rotation, then the second mount is activated
+//               and rest commands are handled by the second mount in a reference frame set by the 1st one
 //
-// Description:	 <To be completed by driver developer>
-//
-// Implements:	ASCOM Telescope interface version: <To be completed by driver developer>
-// Author:		(XXX) Your N. Here <your@email.here>
+// Implements:	ASCOM Telescope interface version: 7.0
+// Author:		(XXX) Your N. Here <maros.rusnak.sk@gmail.com>
 
-// TODO: Customise the SetConnected and InitialiseHardware methods as needed for your hardware
+// MRXXX: DONE: Customise the SetConnected and InitialiseHardware methods as needed for your hardware
 
 using ASCOM;
 using ASCOM.Astrometry;
@@ -15,6 +16,7 @@ using ASCOM.Astrometry.AstroUtils;
 using ASCOM.Astrometry.NOVAS;
 using ASCOM.DeviceInterface;
 using ASCOM.Utilities;
+using ASCOM.Utilities.Interfaces;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -24,12 +26,13 @@ using System.Windows.Forms;
 namespace ASCOM.DoubleMount.Telescope
 {
     //
-    // TODO Customise the InitialiseHardware() method with code to set up a communication path to your hardware and validate that the hardware exists
+    // MRXXX: DONE Customise the InitialiseHardware() method with code to set up a communication path to your hardware and validate that the hardware exists
     //
-    // TODO Customise the SetConnected() method with code to connect to and disconnect from your hardware
-    // NOTE You should not need to customise the code in the Connecting, Connect() and Disconnect() members as these are already fully implemented and call SetConnected() when appropriate.
+    // MRXXX: DONE REMOVED the SetConnected() method with code to connect to and disconnect from your hardware
+    // NOTE You should not need to customise the code in the Connecting, Connect() and Disconnect() members as these are already fully implemented
+    // and call SetConnected() when appropriate.
     //
-    // TODO Replace the not implemented exceptions with code to implement the functions or throw the appropriate ASCOM exceptions.
+    // MRXXX: DONE: Replaced the not implemented exceptions with code to implement the functions or throw the appropriate ASCOM exceptions.
     //
 
     /// <summary>
@@ -39,21 +42,30 @@ namespace ASCOM.DoubleMount.Telescope
     internal static class TelescopeHardware
     {
         // Constants used for Profile persistence
-        internal const string comPortProfileName = "COM Port";
-        internal const string comPortDefault = "COM1";
-        internal const string traceStateProfileName = "Trace Level";
-        internal const string traceStateDefault = "true";
+        // Object to manage the persistence of device configuration values in the ASCOM Profile store
+        internal static ProfileValuesHardware profileValues;
+        // The first mount to be used in the double mount configuration
+        internal static string FirstMount;
+        // The second mount to be used in the double mount configuration
+        internal static string SecondMount;
 
         private static string DriverProgId = ""; // ASCOM DeviceID (COM ProgID) for this driver, the value is set by the driver's class initialiser.
         private static string DriverDescription = ""; // The value is set by the driver's class initialiser.
-        internal static string comPort; // COM port name (if required)
+
         private static bool connectedState; // Local server's connected state
         private static bool runOnce = false; // Flag to enable "one-off" activities only to run once.
         internal static Util utilities; // ASCOM Utilities object for use as required
         internal static AstroUtils astroUtilities; // ASCOM AstroUtilities object for use as required
         internal static TraceLogger tl; // Local server's trace logger object for diagnostic log with information that you specify
 
-        private static List<Guid> uniqueIds = new List<Guid>(); // List of driver instance unique IDs
+        internal static ArrayList registeredTelescopeDevices = new ArrayList();
+
+        // private static List<Guid> connectedGUIDs = new List<Guid>(); // List of driver instance unique IDs
+
+        static public string Latitude;
+        static public string Longitude;
+        static public bool UpdateDriverProfile = false; // Flag to indicate whether the driver profile needs to be updated
+        static public bool UpdateMountProfiles = false; // Flag to indicate whether the mount profiles  need to be updated
 
         /// <summary>
         /// Initializes a new instance of the device Hardware class.
@@ -66,12 +78,14 @@ namespace ASCOM.DoubleMount.Telescope
                 // All other initialisation should go in the InitialiseHardware method.
                 tl = new TraceLogger("", "DoubleMount.Hardware");
 
+                profileValues = new ProfileValuesHardware(Telescope.DriverProgId, "Hardware");
+
                 // DriverProgId has to be set here because it used by ReadProfile to get the TraceState flag.
                 DriverProgId = Telescope.DriverProgId; // Get this device's ProgID so that it can be used to read the Profile configuration values
 
                 // ReadProfile has to go here before anything is written to the log because it loads the TraceLogger enable / disable state.
                 ReadProfile(); // Read device configuration from the ASCOM Profile store, including the trace state
-
+                
                 LogMessage("TelescopeHardware", $"Static initialiser completed.");
             }
             catch (Exception ex)
@@ -89,31 +103,40 @@ namespace ASCOM.DoubleMount.Telescope
         internal static void InitialiseHardware()
         {
             // This method will be called every time a new ASCOM client loads your driver
-            LogMessage("InitialiseHardware", $"Start.");
+            LogMessage("TelescopeHardware", $"InitialiseHardware called.");
 
             // Add any code that you want to run every time a client connects to your driver here
 
             // Add any code that you only want to run when the first client connects in the if (runOnce == false) block below
             if (runOnce == false)
             {
-                LogMessage("InitialiseHardware", $"Starting one-off initialisation.");
+                LogMessage("TelescopeHardware.InitialiseHardware", $"Starting one-off initialisation.");
 
                 DriverDescription = Telescope.DriverDescription; // Get this device's Chooser description
 
-                LogMessage("InitialiseHardware", $"ProgID: {DriverProgId}, Description: {DriverDescription}");
+                LogMessage("TelescopeHardware.InitialiseHardware", $"ProgID: {DriverProgId}, Description: {DriverDescription}");
 
                 connectedState = false; // Initialise connected to false
                 utilities = new Util(); //Initialise ASCOM Utilities object
                 astroUtilities = new AstroUtils(); // Initialise ASCOM Astronomy Utilities object
 
-                LogMessage("InitialiseHardware", "Completed basic initialisation");
+                LogMessage("TelescopeHardware.InitialiseHardware", "Completed basic initialisation");
 
                 // Add your own "one off" device initialisation here e.g. validating existence of hardware and setting up communications
                 // If you are using a serial COM port you will find the COM port name selected by the user through the setup dialogue in the comPort variable.
+                using (Profile profile = new Profile())
+                {
+                    registeredTelescopeDevices = profile.RegisteredDevices(profile.DeviceType);
+                }
 
-                LogMessage("InitialiseHardware", $"One-off initialisation complete.");
+                LogMessage("TelescopeHardware.InitialiseHardware", $"One-off initialisation complete.");
                 runOnce = true; // Set the flag to ensure that this code is not run again
             }
+
+            Latitude  = null;
+            Longitude = null;
+            UpdateDriverProfile = false;
+            UpdateMountProfiles = false;
         }
 
         // PUBLIC COM INTERFACE ITelescopeV4 IMPLEMENTATION
@@ -145,95 +168,12 @@ namespace ASCOM.DoubleMount.Telescope
             }
         }
 
-        /// <summary>Returns the list of custom action names supported by this driver.</summary>
-        /// <value>An ArrayList of strings (SafeArray collection) containing the names of supported actions.</value>
-        public static ArrayList SupportedActions
-        {
-            get
-            {
-                LogMessage("SupportedActions Get", "Returning empty ArrayList");
-                return new ArrayList();
-            }
-        }
-
-        /// <summary>Invokes the specified device-specific custom action.</summary>
-        /// <param name="ActionName">A well known name agreed by interested parties that represents the action to be carried out.</param>
-        /// <param name="ActionParameters">List of required parameters or an <see cref="String.Empty">Empty String</see> if none are required.</param>
-        /// <returns>A string response. The meaning of returned strings is set by the driver author.
-        /// <para>Suppose filter wheels start to appear with automatic wheel changers; new actions could be <c>QueryWheels</c> and <c>SelectWheel</c>. The former returning a formatted list
-        /// of wheel names and the second taking a wheel name and making the change, returning appropriate values to indicate success or failure.</para>
-        /// </returns>
-        public static string Action(string actionName, string actionParameters)
-        {
-            LogMessage("Action", $"Action {actionName}, parameters {actionParameters} is not implemented");
-            throw new ActionNotImplementedException("Action " + actionName + " is not implemented by this driver");
-        }
-
-        /// <summary>
-        /// Transmits an arbitrary string to the device and does not wait for a response.
-        /// Optionally, protocol framing characters may be added to the string before transmission.
-        /// </summary>
-        /// <param name="Command">The literal command string to be transmitted.</param>
-        /// <param name="Raw">
-        /// if set to <c>true</c> the string is transmitted 'as-is'.
-        /// If set to <c>false</c> then protocol framing characters may be added prior to transmission.
-        /// </param>
-        public static void CommandBlind(string command, bool raw)
-        {
-            CheckConnected("CommandBlind");
-            // TODO The optional CommandBlind method should either be implemented OR throw a MethodNotImplementedException
-            // If implemented, CommandBlind must send the supplied command to the mount and return immediately without waiting for a response
-
-            throw new MethodNotImplementedException($"CommandBlind - Command:{command}, Raw: {raw}.");
-        }
-
-        /// <summary>
-        /// Transmits an arbitrary string to the device and waits for a boolean response.
-        /// Optionally, protocol framing characters may be added to the string before transmission.
-        /// </summary>
-        /// <param name="Command">The literal command string to be transmitted.</param>
-        /// <param name="Raw">
-        /// if set to <c>true</c> the string is transmitted 'as-is'.
-        /// If set to <c>false</c> then protocol framing characters may be added prior to transmission.
-        /// </param>
-        /// <returns>
-        /// Returns the interpreted boolean response received from the device.
-        /// </returns>
-        public static bool CommandBool(string command, bool raw)
-        {
-            CheckConnected("CommandBool");
-            // TODO The optional CommandBool method should either be implemented OR throw a MethodNotImplementedException
-            // If implemented, CommandBool must send the supplied command to the mount, wait for a response and parse this to return a True or False value
-
-            throw new MethodNotImplementedException($"CommandBool - Command:{command}, Raw: {raw}.");
-        }
-
-        /// <summary>
-        /// Transmits an arbitrary string to the device and waits for a string response.
-        /// Optionally, protocol framing characters may be added to the string before transmission.
-        /// </summary>
-        /// <param name="Command">The literal command string to be transmitted.</param>
-        /// <param name="Raw">
-        /// if set to <c>true</c> the string is transmitted 'as-is'.
-        /// If set to <c>false</c> then protocol framing characters may be added prior to transmission.
-        /// </param>
-        /// <returns>
-        /// Returns the string response received from the device.
-        /// </returns>
-        public static string CommandString(string command, bool raw)
-        {
-            CheckConnected("CommandString");
-            // TODO The optional CommandString method should either be implemented OR throw a MethodNotImplementedException
-            // If implemented, CommandString must send the supplied command to the mount and wait for a response before returning this to the client
-
-            throw new MethodNotImplementedException($"CommandString - Command:{command}, Raw: {raw}.");
-        }
 
         /// <summary>
         /// Deterministically release both managed and unmanaged resources that are used by this class.
         /// </summary>
         /// <remarks>
-        /// TODO: Release any managed or unmanaged resources that are used in this class.
+        /// Release any managed or unmanaged resources that are used in this class.
         /// 
         /// Do not call this method from the Dispose method in your driver class.
         ///
@@ -275,6 +215,170 @@ namespace ASCOM.DoubleMount.Telescope
         }
 
         /// <summary>
+        /// Returns a description of the device, such as manufacturer and model number. Any ASCII characters may be used.
+        /// </summary>
+        /// <value>The description.</value>
+        public static string Description
+        {
+            // MRXXX: DONE Checked OK
+            // Customise this device description
+            get
+            {
+                LogMessage("Description Get", DriverDescription);
+                return DriverDescription;
+            }
+        }
+
+        /// <summary>
+        /// Descriptive and version information about this ASCOM driver.
+        /// </summary>
+        public static string DriverInfo
+        {
+            // MRXXX: DONE Checked OK
+            get
+            {
+                Version version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+                // Customise this driver description if required
+                string driverInfo = $"Name: {DriverDescription}, Version: {version.Major}.{version.Minor}";
+                LogMessage("DriverInfo Get", driverInfo);
+                return driverInfo;
+            }
+        }
+
+        /// <summary>
+        /// A string containing only the major and minor version of the driver formatted as 'm.n'.
+        /// </summary>
+        public static string DriverVersion
+        {
+            // MRXXX: DONE Checked OK
+            get
+            {
+                Version version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+                string driverVersion = $"{version.Major}.{version.Minor}";
+                LogMessage("DriverVersion Get", driverVersion);
+                return driverVersion;
+            }
+        }
+
+        /// <summary>
+        /// The interface version number that this device supports.
+        /// </summary>
+        public static short InterfaceVersion
+        {
+            // MRXXX: DONE Checked OK
+            // set by the driver wizard
+            get
+            {
+                LogMessage("InterfaceVersion Get", "4");
+                return Convert.ToInt16("4");
+            }
+        }
+
+        /// <summary>
+        /// The short name of the driver, for display purposes
+        /// </summary>
+        public static string Name
+        {
+            // MRXXX: DONE: Customized Name property
+            get
+            {
+                string name = "MRX: Double Mount";
+                LogMessage("Name Get", name);
+                return name;
+            }
+        }
+
+        #endregion
+
+        #region ITelescope Implementation
+
+        /* MRXXX: DONE: Removed unused
+        /// <summary>Returns the list of custom action names supported by this driver.</summary>
+        /// <value>An ArrayList of strings (SafeArray collection) containing the names of supported actions.</value>
+        public static ArrayList SupportedActions // MRXXX: DONE
+        {
+            get
+            {
+                LogMessage("SupportedActions Get", "Returning empty ArrayList");
+                return new ArrayList();
+            }
+        }
+
+        /// <summary>Invokes the specified device-specific custom action.</summary>
+        /// <param name="ActionName">A well known name agreed by interested parties that represents the action to be carried out.</param>
+        /// <param name="ActionParameters">List of required parameters or an <see cref="String.Empty">Empty String</see> if none are required.</param>
+        /// <returns>A string response. The meaning of returned strings is set by the driver author.
+        /// <para>Suppose filter wheels start to appear with automatic wheel changers; new actions could be <c>QueryWheels</c> and <c>SelectWheel</c>. The former returning a formatted list
+        /// of wheel names and the second taking a wheel name and making the change, returning appropriate values to indicate success or failure.</para>
+        /// </returns>
+        public static string Action(string actionName, string actionParameters)
+        {
+            LogMessage("Action", $"Action {actionName}, parameters {actionParameters} is not implemented");
+            throw new ActionNotImplementedException("Action " + actionName + " is not implemented by this driver");
+        }
+
+        /// <summary>
+        /// Transmits an arbitrary string to the device and does not wait for a response.
+        /// Optionally, protocol framing characters may be added to the string before transmission.
+        /// </summary>
+        /// <param name="Command">The literal command string to be transmitted.</param>
+        /// <param name="Raw">
+        /// if set to <c>true</c> the string is transmitted 'as-is'.
+        /// If set to <c>false</c> then protocol framing characters may be added prior to transmission.
+        /// </param>
+        public static void CommandBlind(string command, bool raw)
+        {
+            CheckConnected("CommandBlind");
+            // The optional CommandBlind method should either be implemented OR throw a MethodNotImplementedException
+            // If implemented, CommandBlind must send the supplied command to the mount and return immediately without waiting for a response
+
+            throw new MethodNotImplementedException($"CommandBlind - Command:{command}, Raw: {raw}.");
+        }
+
+        /// <summary>
+        /// Transmits an arbitrary string to the device and waits for a boolean response.
+        /// Optionally, protocol framing characters may be added to the string before transmission.
+        /// </summary>
+        /// <param name="Command">The literal command string to be transmitted.</param>
+        /// <param name="Raw">
+        /// if set to <c>true</c> the string is transmitted 'as-is'.
+        /// If set to <c>false</c> then protocol framing characters may be added prior to transmission.
+        /// </param>
+        /// <returns>
+        /// Returns the interpreted boolean response received from the device.
+        /// </returns>
+        public static bool CommandBool(string command, bool raw)
+        {
+            CheckConnected("CommandBool");
+            // The optional CommandBool method should either be implemented OR throw a MethodNotImplementedException
+            // If implemented, CommandBool must send the supplied command to the mount, wait for a response and parse this to return a True or False value
+
+            throw new MethodNotImplementedException($"CommandBool - Command:{command}, Raw: {raw}.");
+        }
+
+        /// <summary>
+        /// Transmits an arbitrary string to the device and waits for a string response.
+        /// Optionally, protocol framing characters may be added to the string before transmission.
+        /// </summary>
+        /// <param name="Command">The literal command string to be transmitted.</param>
+        /// <param name="Raw">
+        /// if set to <c>true</c> the string is transmitted 'as-is'.
+        /// If set to <c>false</c> then protocol framing characters may be added prior to transmission.
+        /// </param>
+        /// <returns>
+        /// Returns the string response received from the device.
+        /// </returns>
+        public static string CommandString(string command, bool raw)
+        {
+            CheckConnected("CommandString");
+            // The optional CommandString method should either be implemented OR throw a MethodNotImplementedException
+            // If implemented, CommandString must send the supplied command to the mount and wait for a response before returning this to the client
+
+            throw new MethodNotImplementedException($"CommandString - Command:{command}, Raw: {raw}.");
+        }
+
+
+        /// <summary>
         /// Synchronously connects to or disconnects from the hardware
         /// </summary>
         /// <param name="uniqueId">Driver's unique ID</param>
@@ -285,7 +389,7 @@ namespace ASCOM.DoubleMount.Telescope
             if (newState) // We are connecting
             {
                 // Check whether this driver instance has already connected
-                if (uniqueIds.Contains(uniqueId)) // Instance already connected
+                if (connectedGUIDs.Contains(uniqueId)) // Instance already connected
                 {
                     // Ignore the request, the unique ID is already in the list
                     LogMessage("SetConnected", $"Ignoring request to connect because the device is already connected.");
@@ -293,7 +397,7 @@ namespace ASCOM.DoubleMount.Telescope
                 else // Instance not already connected, so connect it
                 {
                     // Check whether this is the first connection to the hardware
-                    if (uniqueIds.Count == 0) // This is the first connection to the hardware so initiate the hardware connection
+                    if (connectedGUIDs.Count == 0) // This is the first connection to the hardware so initiate the hardware connection
                     {
                         //
                         // Add hardware connect logic here
@@ -307,14 +411,14 @@ namespace ASCOM.DoubleMount.Telescope
                     }
 
                     // The hardware either "already was" or "is now" connected, so add the driver unique ID to the connected list
-                    uniqueIds.Add(uniqueId);
+                    connectedGUIDs.Add(uniqueId);
                     LogMessage("SetConnected", $"Unique id {uniqueId} added to the connection list.");
                 }
             }
             else // We are disconnecting
             {
                 // Check whether this driver instance has already disconnected
-                if (!uniqueIds.Contains(uniqueId)) // Instance not connected so ignore request
+                if (!connectedGUIDs.Contains(uniqueId)) // Instance not connected so ignore request
                 {
                     // Ignore the request, the unique ID is not in the list
                     LogMessage("SetConnected", $"Ignoring request to disconnect because the device is already disconnected.");
@@ -322,11 +426,11 @@ namespace ASCOM.DoubleMount.Telescope
                 else // Instance currently connected so disconnect it
                 {
                     // Remove the driver unique ID to the connected list
-                    uniqueIds.Remove(uniqueId);
+                    connectedGUIDs.Remove(uniqueId);
                     LogMessage("SetConnected", $"Unique id {uniqueId} removed from the connection list.");
 
                     // Check whether there are now any connected driver instances 
-                    if (uniqueIds.Count == 0) // There are no connected driver instances so disconnect from the hardware
+                    if (connectedGUIDs.Count == 0) // There are no connected driver instances so disconnect from the hardware
                     {
                         //
                         // Add hardware disconnect logic here
@@ -342,85 +446,11 @@ namespace ASCOM.DoubleMount.Telescope
 
             // Log the current connected state
             LogMessage("SetConnected", $"Currently connected driver ids:");
-            foreach (Guid id in uniqueIds)
+            foreach (Guid id in connectedGUIDs)
             {
                 LogMessage("SetConnected", $" ID {id} is connected");
             }
         }
-
-        /// <summary>
-        /// Returns a description of the device, such as manufacturer and model number. Any ASCII characters may be used.
-        /// </summary>
-        /// <value>The description.</value>
-        public static string Description
-        {
-            // TODO customise this device description if required
-            get
-            {
-                LogMessage("Description Get", DriverDescription);
-                return DriverDescription;
-            }
-        }
-
-        /// <summary>
-        /// Descriptive and version information about this ASCOM driver.
-        /// </summary>
-        public static string DriverInfo
-        {
-            get
-            {
-                Version version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-                // TODO customise this driver description if required
-                string driverInfo = $"Information about the driver itself. Version: {version.Major}.{version.Minor}";
-                LogMessage("DriverInfo Get", driverInfo);
-                return driverInfo;
-            }
-        }
-
-        /// <summary>
-        /// A string containing only the major and minor version of the driver formatted as 'm.n'.
-        /// </summary>
-        public static string DriverVersion
-        {
-            get
-            {
-                Version version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-                string driverVersion = $"{version.Major}.{version.Minor}";
-                LogMessage("DriverVersion Get", driverVersion);
-                return driverVersion;
-            }
-        }
-
-        /// <summary>
-        /// The interface version number that this device supports.
-        /// </summary>
-        public static short InterfaceVersion
-        {
-            // set by the driver wizard
-            get
-            {
-                LogMessage("InterfaceVersion Get", "4");
-                return Convert.ToInt16("4");
-            }
-        }
-
-        /// <summary>
-        /// The short name of the driver, for display purposes
-        /// </summary>
-        public static string Name
-        {
-            // TODO customise this device name as required
-            get
-            {
-                string name = "Short driver name - please customise";
-                LogMessage("Name Get", name);
-                return name;
-            }
-        }
-
-        #endregion
-
-        #region ITelescope Implementation
 
         /// <summary>
         /// Stops a slew in progress.
@@ -1287,6 +1317,7 @@ namespace ASCOM.DoubleMount.Telescope
             LogMessage("Unpark", "Not implemented");
             throw new MethodNotImplementedException("Unpark");
         }
+         */ // MRXXX: DONE: Removed unused
 
         #endregion
 
@@ -1300,7 +1331,6 @@ namespace ASCOM.DoubleMount.Telescope
         {
             get
             {
-                // TODO check that the driver hardware connection exists and is connected to the hardware
                 return connectedState;
             }
         }
@@ -1322,11 +1352,12 @@ namespace ASCOM.DoubleMount.Telescope
         /// </summary>
         internal static void ReadProfile()
         {
-            using (Profile driverProfile = new Profile())
+            if (profileValues != null)
             {
-                driverProfile.DeviceType = "Telescope";
-                tl.Enabled = Convert.ToBoolean(driverProfile.GetValue(DriverProgId, traceStateProfileName, string.Empty, traceStateDefault));
-                comPort = driverProfile.GetValue(DriverProgId, comPortProfileName, string.Empty, comPortDefault);
+                profileValues.Read();
+                FirstMount = profileValues.FirstMount;
+                SecondMount = profileValues.SecondMount;
+                tl.Enabled = string.IsNullOrEmpty(profileValues.TraceLoggerEnabled) ? false : Convert.ToBoolean(profileValues.TraceLoggerEnabled);
             }
         }
 
@@ -1335,11 +1366,12 @@ namespace ASCOM.DoubleMount.Telescope
         /// </summary>
         internal static void WriteProfile()
         {
-            using (Profile driverProfile = new Profile())
+            if (profileValues != null)
             {
-                driverProfile.DeviceType = "Telescope";
-                driverProfile.WriteValue(DriverProgId, traceStateProfileName, tl.Enabled.ToString());
-                driverProfile.WriteValue(DriverProgId, comPortProfileName, comPort.ToString());
+                profileValues.FirstMount = FirstMount;
+                profileValues.SecondMount = SecondMount;
+                profileValues.TraceLoggerEnabled = tl.Enabled.ToString();
+                profileValues.Save();
             }
         }
 

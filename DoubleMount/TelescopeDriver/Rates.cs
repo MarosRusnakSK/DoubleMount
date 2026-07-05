@@ -15,7 +15,8 @@ namespace ASCOM.DoubleMount.Telescope
     // The ClassInterface/None attribute prevents an empty interface called
     // _Rate from being created and used as the [default] interface
     //
-    [Guid("e685b6f9-c85c-4323-9182-4719433e8939")]
+    // MRXXX GUIDs
+    [Guid("F7ED61FA-D12E-4F8A-9443-2353BCA70064")]
     [ClassInterface(ClassInterfaceType.None)]
     [ComVisible(true)]
     public class Rate : IRate
@@ -37,7 +38,7 @@ namespace ASCOM.DoubleMount.Telescope
 
         public void Dispose()
         {
-            // TODO Add any required object clean-up here
+            return;
         }
 
         public double Maximum
@@ -66,7 +67,8 @@ namespace ASCOM.DoubleMount.Telescope
     // The ClassInterface/None attribute prevents an empty interface called
     // _AxisRates from being created and used as the [default] interface
     //
-    [Guid("86c25fa9-592b-488d-a78e-b416cbe29921")]
+    // MRXXX GUIDs
+    [Guid("C6EA6418-DFAF-429D-A4DD-9287AB423620")]
     [ClassInterface(ClassInterfaceType.None)]
     [ComVisible(true)]
     public class AxisRates : IAxisRates, IEnumerable
@@ -94,16 +96,16 @@ namespace ASCOM.DoubleMount.Telescope
             switch (axis)
             {
                 case TelescopeAxes.axisPrimary:
-                    // TODO Initialize this array with any Primary axis rates that your driver may provide
+                    // Initialize this array with any Primary axis rates that your driver may provide
                     // Example: m_Rates = new Rate[] { new Rate(10.5, 30.2), new Rate(54.0, 43.6) }
                     this.rates = new Rate[0];
                     break;
                 case TelescopeAxes.axisSecondary:
-                    // TODO Initialize this array with any Secondary axis rates that your driver may provide
+                    // Initialize this array with any Secondary axis rates that your driver may provide
                     this.rates = new Rate[0];
                     break;
                 case TelescopeAxes.axisTertiary:
-                    // TODO Initialize this array with any Tertiary axis rates that your driver may provide
+                    // Initialize this array with any Tertiary axis rates that your driver may provide
                     this.rates = new Rate[0];
                     break;
             }
@@ -118,7 +120,7 @@ namespace ASCOM.DoubleMount.Telescope
 
         public void Dispose()
         {
-            // TODO Add any required object clean-up here
+            return;
         }
 
         public IEnumerator GetEnumerator()
@@ -149,7 +151,8 @@ namespace ASCOM.DoubleMount.Telescope
     // will work with this .NET 4.0 object.  Changes to this have proved to be challenging
     // and it is strongly suggested that it isn't changed.
     //
-    [Guid("7384df08-539d-4ff5-b61c-0b8bd62ae7de")]
+    // MRXXX GUIDs
+    [Guid("142813C5-0E70-409B-BFEB-86298FF14D6D")]
     [ClassInterface(ClassInterfaceType.None)]
     [ComVisible(true)]
     public class TrackingRates : ITrackingRates, IEnumerable, IEnumerator
@@ -171,8 +174,17 @@ namespace ASCOM.DoubleMount.Telescope
             // the tracking rates supported by your telescope. The one value
             // (tracking rate) that MUST be supported is driveSidereal!
             //
+            // MRXXX: NONE: Initialize this array with any additional tracking rates that your driver may provide
             this.trackingRates = new[] { DriveRates.driveSidereal };
-            // TODO Initialize this array with any additional tracking rates that your driver may provide
+        }
+
+        internal TrackingRates(ITrackingRates trackingRates)
+        {
+            this.trackingRates = new DriveRates[trackingRates.Count];
+            for (int i = 0; i < trackingRates.Count; i++)
+            {
+                this.trackingRates[i] = trackingRates[i + 1];
+            }
         }
 
         #region ITrackingRates Members
@@ -190,7 +202,7 @@ namespace ASCOM.DoubleMount.Telescope
 
         public void Dispose()
         {
-            // TODO Add any required object clean-up here
+            return;
         }
 
         public DriveRates this[int index]

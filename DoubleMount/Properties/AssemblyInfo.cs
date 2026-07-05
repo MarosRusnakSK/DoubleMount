@@ -6,13 +6,12 @@ using System.Runtime.InteropServices;
 // set of attributes. Change these attribute values to modify the information
 // associated with an assembly.
 //
-// TODO - Add your authorship information here
 [assembly: AssemblyTitle("ASCOM.DoubleMount.Telescope")]
-[assembly: AssemblyDescription("ASCOM Local Server Telescope driver for DoubleMount")]
+[assembly: AssemblyDescription("ASCOM Local Server for DoubleMount Telescope")]
 [assembly: AssemblyConfiguration("")]
-[assembly: AssemblyCompany("The ASCOM Initiative")]
-[assembly: AssemblyProduct("ASCOM Local Server Telescope driver for DoubleMount")]
-[assembly: AssemblyCopyright("Copyright © 2026 The ASCOM Initiative")]
+[assembly: AssemblyCompany("The ASCOM Initiative && MRX")]
+[assembly: AssemblyProduct("ASCOM Local Server for DoubleMount Telescope")]
+[assembly: AssemblyCopyright("Copyright © 2026 The ASCOM Initiative && MRX")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 

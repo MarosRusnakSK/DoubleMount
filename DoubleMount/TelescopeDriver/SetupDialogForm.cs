@@ -1,5 +1,6 @@
 using ASCOM.Utilities;
 using System;
+using System.Collections;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -9,7 +10,7 @@ namespace ASCOM.DoubleMount.Telescope
     [ComVisible(false)] // Form not registered for COM!
     public partial class SetupDialogForm : Form
     {
-        const string NO_PORTS_MESSAGE = "No COM ports found";
+        const string NO_DRIVER_MESSAGE = "No telescope drivers found";
         TraceLogger tl; // Holder for a reference to the driver's trace logger
 
         public SetupDialogForm(TraceLogger tlDriver)
@@ -28,21 +29,44 @@ namespace ASCOM.DoubleMount.Telescope
             // Place any validation constraint checks here and update the state variables with results from the dialogue
 
             tl.Enabled = chkTrace.Checked;
+            TelescopeHardware.tl.Enabled = tl.Enabled;
 
-            // Update the COM port variable if one has been selected
-            if (comboBoxComPort.SelectedItem is null) // No COM port selected
+            if (comboBoxTelescopeDriver1.SelectedItem == null)
             {
-                tl.LogMessage("Setup OK", $"New configuration values - COM Port: Not selected");
+                tl.LogMessage("Setup OK", $"New configuration values - FirstMount: Not selected");
+                TelescopeHardware.FirstMount = string.Empty;
             }
-            else if (comboBoxComPort.SelectedItem.ToString() == NO_PORTS_MESSAGE)
+            else if (comboBoxTelescopeDriver1.SelectedItem.ToString() == NO_DRIVER_MESSAGE)
             {
-                tl.LogMessage("Setup OK", $"New configuration values - NO COM ports detected on this PC.");
+                tl.LogMessage("Setup OK", $"New configuration values - FirstMount: No telescope drivers found / N/A");
+                TelescopeHardware.FirstMount = string.Empty;
             }
-            else // A valid COM port has been selected
+            else
             {
-                TelescopeHardware.comPort = (string)comboBoxComPort.SelectedItem;
-                tl.LogMessage("Setup OK", $"New configuration values - COM Port: {comboBoxComPort.SelectedItem}");
+                TelescopeHardware.FirstMount = comboBoxTelescopeDriver1.SelectedItem.ToString();
+                tl.LogMessage("Setup OK", $"New configuration values - FirstMount: {TelescopeHardware.FirstMount}");
             }
+
+            if (comboBoxTelescopeDriver2.SelectedItem == null)
+            {
+                tl.LogMessage("Setup OK", $"New configuration values - SecondMount: Not selected");
+                TelescopeHardware.SecondMount = string.Empty;
+            }
+            else if (comboBoxTelescopeDriver2.SelectedItem.ToString() == NO_DRIVER_MESSAGE)
+            {
+                tl.LogMessage("Setup OK", $"New configuration values - SecondMount: No telescope drivers found / N/A");
+                TelescopeHardware.SecondMount = string.Empty;
+            }
+            else
+            {
+                TelescopeHardware.SecondMount = comboBoxTelescopeDriver2.SelectedItem.ToString();
+                if (TelescopeHardware.SecondMount == TelescopeHardware.FirstMount)
+                    TelescopeHardware.SecondMount = string.Empty; // Prevent the same driver being selected for both mounts
+                tl.LogMessage("Setup OK", $"New configuration values - SecondMount: {TelescopeHardware.SecondMount}");
+            }
+
+            TelescopeHardware.UpdateDriverProfile = checkBoxUpdateDriver.Checked;
+            TelescopeHardware.UpdateMountProfiles = checkBoxUpdateMounts.Checked;
         }
 
         private void CmdCancel_Click(object sender, EventArgs e) // Cancel button event handler
@@ -73,27 +97,49 @@ namespace ASCOM.DoubleMount.Telescope
             // Set the trace checkbox
             chkTrace.Checked = tl.Enabled;
 
-            // set the list of COM ports to those that are currently available
-            comboBoxComPort.Items.Clear(); // Clear any existing entries
-            using (Serial serial = new Serial()) // User the Se5rial component to get an extended list of COM ports
+            // Set list of telescope drivers for combo box in SetupDialogForm.
+            // This is done by querying the ASCOM Profile for registered telescope drivers and populating the combo box with the results.
+            comboBoxTelescopeDriver1.Items.Clear(); // Clear any existing entries
+            comboBoxTelescopeDriver2.Items.Clear(); // Clear any existing entries
+            foreach (KeyValuePair kv in TelescopeHardware.registeredTelescopeDevices)
+                if (kv.Key.ToString() != Telescope.DriverProgId.ToString())
+                {
+                    comboBoxTelescopeDriver1.Items.Add(kv.Key);
+                    if (kv.Key.ToString() == TelescopeHardware.FirstMount)
+                    {
+                        comboBoxTelescopeDriver1.SelectedItem = kv.Key;
+                    }
+                    else
+                    {
+                        comboBoxTelescopeDriver2.Items.Add(kv.Key);
+                        if (kv.Key.ToString() == TelescopeHardware.SecondMount)
+                        {
+                            comboBoxTelescopeDriver2.SelectedItem = kv.Key;
+                        }
+                    }
+                }
+
+            if (comboBoxTelescopeDriver1.Items.Count == 0)
             {
-                comboBoxComPort.Items.AddRange(serial.AvailableCOMPorts);
+                comboBoxTelescopeDriver1.Items.Add(NO_DRIVER_MESSAGE);
+                comboBoxTelescopeDriver1.SelectedItem = NO_DRIVER_MESSAGE;
             }
 
-            // If no ports are found include a message to this effect
-            if (comboBoxComPort.Items.Count == 0)
+            if (comboBoxTelescopeDriver2.Items.Count == 0)
             {
-                comboBoxComPort.Items.Add(NO_PORTS_MESSAGE);
-                comboBoxComPort.SelectedItem = NO_PORTS_MESSAGE;
+                comboBoxTelescopeDriver2.Items.Add(NO_DRIVER_MESSAGE);
+                comboBoxTelescopeDriver2.SelectedItem = NO_DRIVER_MESSAGE;
             }
 
-            // select the current port if possible
-            if (comboBoxComPort.Items.Contains(TelescopeHardware.comPort))
-            {
-                comboBoxComPort.SelectedItem = TelescopeHardware.comPort;
-            }
+            textBoxCoordinates.Text = string.IsNullOrEmpty(TelescopeHardware.Latitude) ? "SITE NOT SET" : 
+                TelescopeHardware.Latitude + ", " + TelescopeHardware.Longitude;
 
-            tl.LogMessage("InitUI", $"Set UI controls to Trace: {chkTrace.Checked}, COM Port: {comboBoxComPort.SelectedItem}");
+            checkBoxUpdateDriver.Checked = TelescopeHardware.UpdateDriverProfile;
+            checkBoxUpdateMounts.Checked = TelescopeHardware.UpdateMountProfiles;
+
+            tl.LogMessage("InitUI", 
+                $"Set UI controls to Trace: {chkTrace.Checked}, FirstMount: {comboBoxTelescopeDriver1.SelectedItem}, SecondMount: {comboBoxTelescopeDriver2.SelectedItem}");
+
         }
 
         private void SetupDialogForm_Load(object sender, EventArgs e)

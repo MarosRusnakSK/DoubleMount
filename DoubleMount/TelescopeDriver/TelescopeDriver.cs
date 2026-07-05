@@ -1,23 +1,28 @@
-// TODO fill in this information for your driver, then remove this line!
-//
 // ASCOM Telescope driver for DoubleMount
 //
-// Description:	 <To be completed by driver developer>
+// ASCOM Telescope driver class for DoubleMount
 //
-// Implements:	ASCOM Telescope interface version: <To be completed by driver developer>
-// Author:		(XXX) Your N. Here <your@email.here>
+// Description:	 ASCOM Telescope driver to handle 2 mounts as one virtual mount
+//               It is assumed to have a second mount mounted on top of the first one
+//               First mount os moved to "pole" of the rotation, then the second mount is activated
+//               and rest commands are handled by the second mount in a reference frame set by the 1st one
 //
+// Implements:	ASCOM Telescope interface version: 7.0
+// Author:		(XXX) Your N. Here <maros.rusnak.sk@gmail.com>
 
-using ASCOM;
+
 using ASCOM.DeviceInterface;
 using ASCOM.LocalServer;
 using ASCOM.Utilities;
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Windows.Forms.VisualStyles;
 
 namespace ASCOM.DoubleMount.Telescope
 {
@@ -35,9 +40,10 @@ namespace ASCOM.DoubleMount.Telescope
     /// ASCOM Telescope Driver for DoubleMount.
     /// </summary>
     [ComVisible(true)]
-    [Guid("5aafa420-c0f1-43a4-801b-eb077b3fc001")]
+    // MRXXX GUIDs
+    [Guid("090E0C23-32C0-4D1B-8C4C-36CFE9F9C840")]
     [ProgId("ASCOM.DoubleMount.Telescope")]
-    [ServedClassName("ASCOM Telescope Driver for DoubleMount")] // Driver description that appears in the Chooser, customise as required
+    [ServedClassName("ASCOM DoubleMount Telescope")] // Driver description that appears in the Chooser, customise as required
     [ClassInterface(ClassInterfaceType.None)]
     public class Telescope : ReferenceCountedObjectBase, ITelescopeV4, IDisposable
     {
@@ -53,6 +59,61 @@ namespace ASCOM.DoubleMount.Telescope
         private bool disposedValue;
 
         private Guid uniqueId; // A unique ID for this instance of the driver
+
+        private ProfileValuesTelescope profileValues; // Profile values for this instance of the driver
+        private string Latitude { get; set; }
+        private string Longitude { get; set; }
+
+        private double _targetRightAscension; // 0..24h
+        private double _targetDeclination;   // -90..90deg
+
+        private ASCOM.DriverAccess.Telescope FirstMount
+        {
+            get
+            {
+                if (firstMount == null && !string.IsNullOrEmpty(TelescopeHardware.FirstMount))
+                    firstMount = new ASCOM.DriverAccess.Telescope(TelescopeHardware.FirstMount);
+                // LogMessage("FirstMount", $"Returning first mount: {firstMount?.DriverInfo ?? "null"}");
+                return firstMount;
+            }
+        }
+
+        private ASCOM.DriverAccess.Telescope SecondMount
+        {
+            get
+            {
+                if (secondMount == null && !string.IsNullOrEmpty(TelescopeHardware.SecondMount))
+                    secondMount = new ASCOM.DriverAccess.Telescope(TelescopeHardware.SecondMount);
+                // LogMessage("SecondMount", $"Returning second mount: {secondMount?.DriverInfo ?? "null"}"); 
+                return secondMount;
+            }
+        }
+
+        // MRXXX: Specific double mount data are HERE
+        private ASCOM.DriverAccess.Telescope firstMount;
+        private ASCOM.DriverAccess.Telescope secondMount;
+
+        private bool secondMountIsActive;
+
+        private ArrayList ownActions = new ArrayList();
+
+        const string ACTIVATE = "ActivateSecondMount";
+        const string DEACTIVATE = "DeactivateSecondMount";
+        const string SETCENTER = "SetTargetCenter";
+        const string SETCORNER = "SetTargetCorner";
+        const string SETSTEPSX = "SetMozaicStepsRA";
+        const string SETSTEPSY = "SetMozaicStepsDEC";
+        const string GOTONEXT = "GoToMozaicNEXT";
+
+        private TrackingRates firstMountTrackingRates = null;
+        private TrackingRates simpleTrackingRates = new TrackingRates(); // Default implementation
+
+        private double[] MozaicCenter;
+        private double[] MozaicCorner;
+        private int[] MozaicSteps;
+        private bool[] MozaicCovered;
+        private int MozaicPosition; 
+        private bool MozaicInitialized;
 
         #region Initialisation and Dispose
 
@@ -88,6 +149,44 @@ namespace ASCOM.DoubleMount.Telescope
 
                 // Create a unique ID to identify this driver instance
                 uniqueId = Guid.NewGuid();
+
+                profileValues = new ProfileValuesTelescope(Telescope.DriverProgId, "Telescope");
+                if (profileValues != null)
+                {
+                    profileValues.Read();
+                    Latitude = profileValues.Latitude;
+                    Longitude = profileValues.Longitude;
+                }
+
+                secondMountIsActive = false; // Initialise second mount to inactive
+
+                // MRXXX: DONE: Add all actions available locally
+                ownActions.Add(ACTIVATE);
+                ownActions.Add(DEACTIVATE);
+                ownActions.Add(SETCENTER);
+                ownActions.Add(SETCORNER);
+                ownActions.Add(SETSTEPSX);
+                ownActions.Add(SETSTEPSY);
+                ownActions.Add(GOTONEXT);
+
+                // initialise arrays before using them
+                MozaicCenter = new double[2];
+                MozaicCorner = new double[2];
+                MozaicSteps = new int[2];
+
+                // MRXXX: DONE: Mozaic definition
+                MozaicCenter[0] = 90.00;
+                MozaicCenter[1] = 90.00;
+                MozaicCorner[0] = 90.00;
+                MozaicCorner[1] = 90.00;
+                MozaicSteps[0] = 0;
+                MozaicSteps[1] = 0;
+                MozaicCovered = null;
+                MozaicPosition = -1;
+                MozaicInitialized = false;
+
+                _targetRightAscension = double.NaN;
+                _targetDeclination = double.NaN;
 
                 LogMessage("Telescope", "Completed initialisation");
             }
@@ -163,6 +262,26 @@ namespace ASCOM.DoubleMount.Telescope
                             tl.Dispose();
                             tl = null;
                         }
+
+                        // Clear settings NOT to connect to mounts unexpectedly when the driver is reloaded.
+                        Latitude = null;
+                        Longitude = null;
+
+                        // Dispose of the first mount
+                        if (!(firstMount is null))
+                        {
+                            firstMount.Connected = false;
+                            firstMount.Dispose();
+                            firstMount = null;
+                        }
+                        // Dispose of the second mount
+                        if (!(secondMount is null))
+                        {
+                            secondMount.Connected = false;
+                            secondMount.Dispose();
+                            secondMount = null;
+                        }
+
                     }
                     catch (Exception)
                     {
@@ -206,9 +325,16 @@ namespace ASCOM.DoubleMount.Telescope
                 }
                 else // Show dialogue
                 {
-                    LogMessage("SetupDialog", $"Calling SetupDialog.");
+                    LogMessage("Telescope.SetupDialog", $"Calling SetupDialog.");
+                    TelescopeHardware.Latitude = Latitude;
+                    TelescopeHardware.Longitude = Longitude;
+                    TelescopeHardware.UpdateDriverProfile = false;
+                    TelescopeHardware.UpdateMountProfiles = false;   
                     TelescopeHardware.SetupDialog();
-                    LogMessage("SetupDialog", $"Completed.");
+
+                    UpdateProfile(TelescopeHardware.UpdateDriverProfile, TelescopeHardware.UpdateMountProfiles);
+
+                    LogMessage("Telescope.SetupDialog", $"Completed.");
                 }
             }
             catch (Exception ex)
@@ -220,16 +346,25 @@ namespace ASCOM.DoubleMount.Telescope
 
         /// <summary>Returns the list of custom action names supported by this driver.</summary>
         /// <value>An ArrayList of strings (SafeArray collection) containing the names of supported actions.</value>
-        public ArrayList SupportedActions
+        public ArrayList SupportedActions  // MRXXX: DONE: Added second mount activation/deactivation action
         {
             get
             {
                 try
                 {
                     CheckConnected($"SupportedActions");
-                    ArrayList actions = TelescopeHardware.SupportedActions;
-                    LogMessage("SupportedActions", $"Returning {actions.Count} actions.");
-                    return actions;
+                    ArrayList supportedActions = new ArrayList();
+                    supportedActions.AddRange(ownActions);
+                    if (FirstMount != null && FirstMount.Connected)
+                    {
+                        supportedActions.AddRange(AddActionPrefix("M1.", FirstMount.SupportedActions));
+                    }
+                    if (SecondMount != null && SecondMount.Connected)
+                    {
+                        supportedActions.AddRange(AddActionPrefix("M2.", SecondMount.SupportedActions));
+                    }
+                    LogMessage("SupportedActions", $"Returning {supportedActions.Count} actions.");
+                    return supportedActions;
                 }
                 catch (Exception ex)
                 {
@@ -248,12 +383,108 @@ namespace ASCOM.DoubleMount.Telescope
         /// </returns>
         public string Action(string actionName, string actionParameters)
         {
+            // MRXXX: DONE: Implemented second mount activation/deactivation action
+            bool result = false;
+            string actionResponse = "Action failed.";
+            string otherAction;
+            int steps = 0;
             try
             {
                 CheckConnected($"Action {actionName} - {actionParameters}");
                 LogMessage("", $"Calling Action: {actionName} with parameters: {actionParameters}");
-                string actionResponse = TelescopeHardware.Action(actionName, actionParameters);
-                LogMessage("Action", $"Completed.");
+
+                int i = ownActions.IndexOf(actionName);
+
+                if (string.Equals(actionName, ACTIVATE, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    result = ActivateSecondMount(true);
+                    if (result) actionResponse = "Second mount activated.";
+                    else actionResponse = "Second mount activation failed.";
+                }
+                else if (string.Equals(actionName, DEACTIVATE, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    result = ActivateSecondMount(false);
+                    if (result) actionResponse = "Second mount deactivated.";
+                    else actionResponse = "Second mount deactivation failed.";
+                }
+                else if (string.Equals(actionName, SETCENTER, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        MozaicCenter[0] = SecondMount.Azimuth;
+                        MozaicCenter[1] = SecondMount.Altitude;
+                        result = true;
+                        actionResponse = $"Mozaic Center Set to (X AZ/Alt): {MozaicCenter[0]}, {MozaicCenter[1]}";
+                    }
+                }
+                else if (string.Equals(actionName, SETCORNER, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        MozaicCorner[0] = SecondMount.Azimuth;
+                        MozaicCorner[1] = SecondMount.Altitude;
+                        result = true;
+                        actionResponse = $"Mozaic Corner Set to (L AZ/Alt): {MozaicCorner[0]}, {MozaicCorner[1]}";
+                    }
+                }
+                else if (string.Equals(actionName, SETSTEPSX, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        try { steps = int.Parse(actionParameters); }
+                        catch { steps = -1; }
+                        if (steps < 0) steps = 0;
+                        MozaicSteps[0] = steps;
+                        result = true;
+                        actionResponse = $"MozaicSteps[0] = {MozaicSteps[0]}";
+                    }
+                }
+                else if (string.Equals(actionName, SETSTEPSY, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        try { steps = int.Parse(actionParameters); }
+                        catch { steps = -1; }
+                        if (steps < 0) steps = 0;
+                        MozaicSteps[1] = steps;
+                        result = true;
+                        actionResponse = $"MozaicSteps[1] = {MozaicSteps[1]}";
+                    }
+                }
+                else if (string.Equals(actionName, GOTONEXT, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        if (string.Equals(actionParameters, "RA", StringComparison.InvariantCultureIgnoreCase))
+                            result = GoToNextMozaic(1, 0);
+                        else
+                            result = GoToNextMozaic(0, 1);
+                        if (result) actionResponse = "Second Mount MOVED to next mozaic plate...";
+                        else actionResponse = "GOTO Mozaic next FAILED!";
+
+                    }
+                }
+                else if (actionName.Length > 3)  // Forward action to active mount, if the action is supported by that mount
+                {
+                    otherAction = actionName.Substring(3); // remove prefix "M1." or "M2."
+                    if (FirstMount != null && FirstMount.Connected && actionName.StartsWith("M1."))
+                    {
+                        if (FirstMount.SupportedActions.IndexOf(otherAction) != -1)
+                        {
+                            LogMessage("", $"Calling Action: >>> FirstMount: {otherAction} with parameters: {actionParameters}");
+                            actionResponse = FirstMount.Action(otherAction, actionParameters);
+                        }
+                    }
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected && actionName.StartsWith("M2."))
+                    {
+                        if (SecondMount.SupportedActions.IndexOf(otherAction) != -1)
+                        {
+                            LogMessage("", $"Calling Action: >>> SecondMount: {otherAction} with parameters: {actionParameters}");
+                            actionResponse = SecondMount.Action(otherAction, actionParameters);
+                        }
+                    }
+                }
+                LogMessage("Action", $"Completed, {actionName} ({i}), result: {actionResponse}");
                 return actionResponse;
             }
             catch (Exception ex)
@@ -278,7 +509,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected($"CommandBlind: {command}, Raw: {raw}");
                 LogMessage("CommandBlind", $"Calling method - Command: {command}, Raw: {raw}");
-                TelescopeHardware.CommandBlind(command, raw);
+                // TelescopeHardware.CommandBlind(command, raw);
+                // Handle only special commands here, otherwise pass to the active mount
+                if (FirstMount  != null && FirstMount.Connected)
+                    FirstMount.CommandBlind(command, raw);
                 LogMessage("CommandBlind", $"Completed.");
             }
             catch (Exception ex)
@@ -304,10 +538,14 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                bool commandBoolResponse = false; // Default to false if no mount is connected
                 CheckConnected($"CommandBool: {command}, Raw: {raw}");
-                LogMessage("CommandBlind", $"Calling method - Command: {command}, Raw: {raw}");
-                bool commandBoolResponse = TelescopeHardware.CommandBool(command, raw);
-                LogMessage("CommandBlind", $"Returning: {commandBoolResponse}.");
+                LogMessage("CommandBool", $"Calling method - Command: {command}, Raw: {raw}");
+                // bool commandBoolResponse = TelescopeHardware.CommandBool(command, raw);
+                // Handle only special commands here, otherwise pass to the active mount
+                if (FirstMount != null && FirstMount.Connected)
+                    commandBoolResponse = FirstMount.CommandBool(command, raw);
+                LogMessage("CommandBool", $"Returning: {commandBoolResponse}.");
                 return commandBoolResponse;
             }
             catch (Exception ex)
@@ -333,9 +571,13 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                string commandStringResponse = null; // Default to null if no mount is connected
                 CheckConnected($"CommandString: {command}, Raw: {raw}");
                 LogMessage("CommandString", $"Calling method - Command: {command}, Raw: {raw}");
-                string commandStringResponse = TelescopeHardware.CommandString(command, raw);
+                // string commandStringResponse = TelescopeHardware.CommandString(command, raw);
+                // Handle only special commands here, otherwise pass to the active mount
+                if (FirstMount != null && FirstMount.Connected)
+                    commandStringResponse = FirstMount.CommandString(command, raw);
                 LogMessage("CommandString", $"Returning: {commandStringResponse}.");
                 return commandStringResponse;
             }
@@ -351,46 +593,56 @@ namespace ASCOM.DoubleMount.Telescope
         /// </summary>
         public void Connect()
         {
+            if (connectedState)
+            {
+                LogMessage("Connect", "Device already connected, ignoring method");
+                return;
+            }
+
+            // Initialise connection variables
+            connectionException = null; // Clear any previous exception
+            connectingState = true;
+
             try
             {
-                if (connectedState)
-                {
-                    LogMessage("Connect", "Device already connected, ignoring method");
-                    return;
-                }
+                // Connect to the First mount.
+                if (FirstMount == null || !ConnectMount(1) || !FirstMount.Connected)
+                    throw new Exception("Cannot connect to the First mount!");
 
-                // Initialise connection variables
-                connectionException = null; // Clear any previous exception
-                connectingState = true;
+                // Connect to the Second mount, if it is configured in the driver profile.
+                if (SecondMount != null && !SecondMount.Connected && !ConnectMount(2))
+                    throw new Exception("Cannot connect to the Second mount!");
 
-                // Start a task to connect to the hardware and then set the connected state to true
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        LogMessage("Connect Task", "Starting connection");
-                        TelescopeHardware.SetConnected(uniqueId, true);
-                        connectedState = true;
-                        LogMessage("Connect Task", "Connection completed");
-                    }
-                    catch (Exception ex)
-                    {
-                        // Something went wrong so save the returned exception to return through Connecting and log the event.
-                        connectionException = ex;
-                        LogMessage("Connect Task", $"The connect task threw an exception: {ex.Message}\r\n{ex}");
-                    }
-                    finally
-                    {
-                        connectingState = false;
-                    }
-                });
+                // Connection successfull, set the state and log the event.
+                connectedState = true;
+                LogMessage("Connect", $"Connect completed OK");
             }
             catch (Exception ex)
             {
-                LogMessage("Connect", $"Threw an exception: \r\n{ex}");
-                throw;
+                // Something went wrong so save the returned exception to return through Connecting and log the event.
+                connectionException = ex;
+                LogMessage("Connect", $"The connect method threw an exception: {ex.Message}\r\n{ex}");
             }
-            LogMessage("Connect", $"Connect completed OK");
+            finally
+            {
+                // Clear temporary connection variables so that the driver is ready for the next Connect() or Disconnect() call.
+                connectingState = false;
+            }
+
+            if (!connectedState && connectionException != null)
+                throw connectionException;
+
+            // MRXXX: DONE: No tasks is needed - synchronous methods. 
+            // Start a task to connect to the hardware and then set the connected state to true
+            // _ = Task.Run(() =>
+            // {
+            // try
+            // {
+            //     LogMessage("Connect Task", "Starting connection");
+            //     TelescopeHardware.SetConnected(uniqueId, true);
+            //     LogMessage("Connect Task", "Connection completed");
+            // }
+            // });
         }
 
         /// <summary>
@@ -427,16 +679,20 @@ namespace ASCOM.DoubleMount.Telescope
                     if (value)
                     {
                         LogMessage("Connected Set", "Connecting to device...");
-                        TelescopeHardware.SetConnected(uniqueId, true);
+                        // TelescopeHardware.SetConnected(uniqueId, true);
+                        // Connect to the mount(s) and set the connected state to true
+                        Connect();
                         LogMessage("Connected Set", "Connected OK");
                         connectedState = true;
                     }
                     else
                     {
-                        connectedState = false;
                         LogMessage("Connected Set", "Disconnecting from device...");
-                        TelescopeHardware.SetConnected(uniqueId, false);
+                        // TelescopeHardware.SetConnected(uniqueId, false);
+                        // Disconnect from the mount(s) and set the connected state to true
+                        Disconnect();
                         LogMessage("Connected Set", "Disconnected OK");
+                        connectedState = false;
                     }
                 }
                 catch (Exception ex)
@@ -468,47 +724,71 @@ namespace ASCOM.DoubleMount.Telescope
         /// </summary>
         public void Disconnect()
         {
+            if (!connectedState)
+            {
+                LogMessage("Disconnect", "Device already disconnected, ignoring method");
+                return;
+            }
+
+            // Initialise connection variables
+            connectionException = null; // Clear any previous exception
+            connectingState = true;
+
             try
             {
-                if (!connectedState)
+                // Perform the actual disconnection logic here
+
+                // "Deactivate" the second mount if it is active
+                ActivateSecondMount(false);
+
+                // Disconnect the second mount if it is connected
+                if (SecondMount != null && SecondMount.Connected)
                 {
-                    LogMessage("Disconnect", "Device already disconnected, ignoring method");
-                    return;
+                    SecondMount.Connected = false;
+                    LogMessage("Disconnect", "Disconnected from the Second mount.");
                 }
 
-                // Initialise connection variables
-                connectionException = null; // Clear any previous exception
-                connectingState = true;
-
-                // Start a task to connect to the hardware and then set the connected state to true
-                _ = Task.Run(() =>
+                // Disconnect the first mount if it is connected
+                if (FirstMount != null && FirstMount.Connected)
                 {
-                    try
-                    {
-                        LogMessage("Disconnect Task", "Calling Connected");
-                        TelescopeHardware.SetConnected(uniqueId, false);
-                        connectedState = false;
-                        LogMessage("Disconnect Task", "Disconnection completed");
-                    }
-                    catch (Exception ex)
-                    {
-                        // Something went wrong so save the returned exception to return through Connecting and log the event.
-                        connectionException = ex;
-                        LogMessage("Disconnect Task", $"The disconnect task threw an exception: {ex.Message}\r\n{ex}");
-                    }
-                    finally
-                    {
-                        connectingState = false;
-                    }
-                });
+                    FirstMount.Connected = false;
+                    LogMessage("Disconnect", "Disconnected from the First mount.");
+                }
+
+                // Disconnection successfull, set the state and log the event.
+                connectedState = false;
+                LogMessage("Disconnect", $"Disconnect completed OK");
+
             }
             catch (Exception ex)
             {
-                LogMessage("Disconnect", $"Threw an exception: {ex.Message}\r\n{ex}");
-                throw;
+                // Something went wrong so save the returned exception to return through Connecting and log the event.
+                connectionException = ex;
+                LogMessage("Disconnect", $"The disconnect method threw an exception: {ex.Message}\r\n{ex}");
+            }
+            finally
+            {
+                // Clear temporary connection variables so that the driver is ready for the next Connect() or Disconnect() call.
+                connectingState = false;
             }
 
-            LogMessage("Disconnect", $"Disconnect completed OK");
+            if (connectedState && connectionException != null)
+                throw connectionException;
+
+            // MRXXX: DONE: No tasks is needed - synchronous methods. 
+            // Start a task to disconnect from the hardware and then set the connected state to true
+            /*
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    LogMessage("Disconnect Task", "Calling Connected");
+                    TelescopeHardware.SetConnected(uniqueId, false);
+                    connectedState = false;
+                    LogMessage("Disconnect Task", "Disconnection completed");
+                }
+            });
+            */
         }
 
         /// <summary>
@@ -521,7 +801,7 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
-                    CheckConnected($"Description");
+                    // CheckConnected($"Description");
                     string description = TelescopeHardware.Description;
                     LogMessage("Description", description);
                     return description;
@@ -635,7 +915,17 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("AbortSlew");
                 LogMessage("AbortSlew", $"Calling method.");
-                TelescopeHardware.AbortSlew();
+                // TelescopeHardware.AbortSlew();
+                if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                {
+                    SecondMount.AbortSlew();
+                    LogMessage("AbortSlew", $"Aborted slew on the Second mount.");
+                }
+                else if (FirstMount != null && FirstMount.Connected)
+                {
+                    FirstMount.AbortSlew();
+                    LogMessage("AbortSlew", $"Aborted slew on the First mount.");
+                }
                 LogMessage("AbortSlew", $"Completed.");
             }
             catch (Exception ex)
@@ -654,8 +944,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    AlignmentModes alignmentMode = AlignmentModes.algGermanPolar; // Default to German Polar if no mount is connected
                     CheckConnected("AlignmentMode");
-                    AlignmentModes alignmentMode = TelescopeHardware.AlignmentMode;
+                    // AlignmentModes alignmentMode = TelescopeHardware.AlignmentMode;
+                    if (FirstMount != null && FirstMount.Connected)
+                        alignmentMode = FirstMount.AlignmentMode;
                     LogMessage("AlignmentMode", alignmentMode.ToString());
                     return alignmentMode;
                 }
@@ -676,8 +969,30 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double altitude = 0.00; // Default value
+                    double azimuth = 0.00;
                     CheckConnected("Altitude");
-                    double altitude = TelescopeHardware.Altitude;
+                    // double altitude = TelescopeHardware.Altitude;
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        // MRXXX: DONE: Implement Coordinates Transformations
+                        // see also get_Azimuth
+                        azimuth = (FirstMount.SideOfPier == PierSide.pierEast) ? SecondMount.Azimuth - 90.0 : SecondMount.Azimuth + 90.0;
+                        azimuth = Range.Range360(azimuth);
+                        // Calculate vector = HA + DEC of the First mount....
+                        double[] vector = Coordinate.AltAz2HaDec(SecondMount.Altitude, azimuth, FirstMount.Declination);
+                        // Calculate actual HA by adding HA of the first mount
+                        azimuth = vector[0] + FirstMount.SiderealTime - FirstMount.RightAscension;
+                        vector[0] = Range.Range24(azimuth);
+                        // Calculate back Altitude and Azimuth via FirstMount coordinates transform
+                        double[] vector2 = Coordinate.HaDec2AltAz(vector[0], vector[1], FirstMount.SiteLatitude);
+                        altitude = vector2[0];  // Altitude
+                        // altitude = SecondMount.Altitude;  // DONE implemented, not needed more
+                    }
+                    else if (FirstMount != null && FirstMount.Connected)
+                    {
+                        altitude = FirstMount.Altitude;
+                    }
                     LogMessage("Altitude", altitude.ToString());
                     return altitude;
                 }
@@ -698,8 +1013,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double apertureArea = 0.0001; // Default value to avoid divide by zero errors
                     CheckConnected("ApertureArea");
-                    double apertureArea = TelescopeHardware.ApertureArea;
+                    // double apertureArea = TelescopeHardware.ApertureArea;
+                    if (FirstMount != null && FirstMount.Connected)
+                        apertureArea = FirstMount.ApertureArea;
                     LogMessage("ApertureArea", apertureArea.ToString());
                     return apertureArea;
                 }
@@ -720,10 +1038,13 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double apertureDiameter = 0.01; // Default value to avoid divide by zero errors
                     CheckConnected("ApertureDiameter");
-                    double apertureArea = TelescopeHardware.ApertureDiameter;
-                    LogMessage("ApertureDiameter", apertureArea.ToString());
-                    return apertureArea;
+                    // double apertureDiameter = TelescopeHardware.ApertureDiameter;
+                    if (FirstMount != null && FirstMount.Connected)
+                        apertureDiameter = FirstMount.ApertureDiameter;
+                    LogMessage("ApertureDiameter", apertureDiameter.ToString());
+                    return apertureDiameter;
                 }
                 catch (Exception ex)
                 {
@@ -743,8 +1064,15 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool atHome = true; // Default value
                     CheckConnected("AtHome");
-                    bool atHome = TelescopeHardware.AtHome;
+                    // bool atHome = TelescopeHardware.AtHome;
+                    // While second mount is active, check status of the second mount first
+                    if (atHome && secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                        atHome = SecondMount.AtHome;
+                    // Check status of the firest mount
+                    if (atHome && FirstMount != null && FirstMount.Connected)
+                        atHome = FirstMount.AtHome;
                     LogMessage("AtHome", atHome.ToString());
                     return atHome;
                 }
@@ -765,8 +1093,18 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool atPark = true;
                     CheckConnected("AtPark");
-                    bool atPark = TelescopeHardware.AtPark;
+                    // bool atPark = TelescopeHardware.AtPark;
+                    // While second mount is active, check status of the second mount first
+                    if (atPark && secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                        atPark = SecondMount.AtPark;
+                    // Deactivate the second mount when it is parked
+                    if (atPark && secondMountIsActive)
+                        secondMountIsActive = false;
+                    // Check status of the firest mount
+                    if (atPark && FirstMount != null && FirstMount.Connected)
+                        atPark = FirstMount.AtPark;
                     LogMessage("AtPark", atPark.ToString());
                     return atPark;
                 }
@@ -787,8 +1125,11 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                IAxisRates axisRates = new AxisRates(axis);
                 CheckConnected("AxisRates");
-                IAxisRates axisRates = TelescopeHardware.AxisRates(axis);
+                // IAxisRates axisRates = TelescopeHardware.AxisRates(axis);
+                if (FirstMount != null && FirstMount.Connected)
+                    axisRates = FirstMount.AxisRates(axis);
                 LogMessage("AxisRates", $"Axis: {axis} returned {axisRates.Count} rates.");
                 return axisRates;
             }
@@ -808,8 +1149,29 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double azimuth = 0.00; // Default value
                     CheckConnected("Azimuth");
-                    double azimuth = TelescopeHardware.Azimuth;
+                    // double azimuth = TelescopeHardware.Azimuth;
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        // MRXXX: DONE: Implement Coordinates Transformations
+                        // see also get_Altitude
+                        azimuth = (FirstMount.SideOfPier == PierSide.pierEast) ? SecondMount.Azimuth - 90.0 : SecondMount.Azimuth + 90.0;
+                        azimuth = Range.Range360(azimuth);
+                        // Calculate vector = HA + DEC of the First mount....
+                        double[] vector = Coordinate.AltAz2HaDec(SecondMount.Altitude, azimuth, FirstMount.Declination);
+                        // Calculate actual HA by adding HA of the first mount
+                        azimuth = vector[0] + FirstMount.SiderealTime - FirstMount.RightAscension;
+                        vector[0] = Range.Range24(azimuth);
+                        // Calculate back Altitude and Azimuth via FirstMount coordinates transform
+                        double[] vector2 = Coordinate.HaDec2AltAz(vector[0], vector[1], FirstMount.SiteLatitude);
+                        azimuth = vector2[1];  // Azimuth
+                        // azimuth = SecondMount.Azimuth; // DONE implemented, not needed more
+                    }
+                    else if (FirstMount != null && FirstMount.Connected)
+                    {
+                        azimuth = FirstMount.Azimuth;
+                    }
                     LogMessage("Azimuth", azimuth.ToString());
                     return azimuth;
                 }
@@ -830,8 +1192,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canFindHome = false; // Default value
                     CheckConnected("CanFindHome");
-                    bool canFindHome = TelescopeHardware.CanFindHome;
+                    // bool canFindHome = TelescopeHardware.CanFindHome;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canFindHome = FirstMount.CanFindHome;
                     LogMessage("CanFindHome", canFindHome.ToString());
                     return canFindHome;
                 }
@@ -850,8 +1215,11 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                bool canMoveAxis = false;
                 CheckConnected("CanMoveAxis");
-                bool canMoveAxis = TelescopeHardware.CanMoveAxis(axis);
+                // bool canMoveAxis = TelescopeHardware.CanMoveAxis(axis);
+                if (FirstMount != null && FirstMount.Connected)
+                    canMoveAxis = FirstMount.CanMoveAxis(axis);
                 LogMessage("CanMoveAxis", $"Axis: {axis} returned {canMoveAxis}.");
                 return canMoveAxis;
             }
@@ -871,8 +1239,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canPark = false; // Default value
                     CheckConnected("CanPark");
-                    bool canPark = TelescopeHardware.CanPark;
+                    // bool canPark = TelescopeHardware.CanPark;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canPark = FirstMount.CanPark;
                     LogMessage("CanPark", canPark.ToString());
                     return canPark;
                 }
@@ -893,8 +1264,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canPulseGuide = false; // Default value
                     CheckConnected("CanPulseGuide");
-                    bool canPulseGuide = TelescopeHardware.CanPulseGuide;
+                    // bool canPulseGuide = TelescopeHardware.CanPulseGuide;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canPulseGuide = FirstMount.CanPulseGuide;
                     LogMessage("CanPulseGuide", canPulseGuide.ToString());
                     return canPulseGuide;
                 }
@@ -915,8 +1289,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSetDeclinationRate = false;
                     CheckConnected("CanSetDeclinationRate");
-                    bool canSetDeclinationRate = TelescopeHardware.CanSetDeclinationRate;
+                    // bool canSetDeclinationRate = TelescopeHardware.CanSetDeclinationRate;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSetDeclinationRate = FirstMount.CanSetDeclinationRate;
                     LogMessage("CanSetDeclinationRate", canSetDeclinationRate.ToString());
                     return canSetDeclinationRate;
                 }
@@ -937,8 +1314,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSetGuideRates = false; // Default value
                     CheckConnected("CanSetGuideRates");
-                    bool canSetGuideRates = TelescopeHardware.CanSetGuideRates;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSetGuideRates = FirstMount.CanSetGuideRates;
                     LogMessage("CanSetGuideRates", canSetGuideRates.ToString());
                     return canSetGuideRates;
                 }
@@ -959,8 +1338,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSetPark = false;
                     CheckConnected("CanSetPark");
-                    bool canSetPark = TelescopeHardware.CanSetPark;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSetPark = FirstMount.CanSetPark;
                     LogMessage("CanSetPark", canSetPark.ToString());
                     return canSetPark;
                 }
@@ -981,8 +1362,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSetPierSide = false;
                     CheckConnected("CanSetPierSide");
-                    bool canSetPierSide = TelescopeHardware.CanSetPierSide;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSetPierSide = FirstMount.CanSetPierSide;
                     LogMessage("CanSetPierSide", canSetPierSide.ToString());
                     return canSetPierSide;
                 }
@@ -1003,8 +1386,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSetRightAscensionRate = false;
                     CheckConnected("CanSetRightAscensionRate");
-                    bool canSetRightAscensionRate = TelescopeHardware.CanSetRightAscensionRate;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSetRightAscensionRate = FirstMount.CanSetRightAscensionRate;
                     LogMessage("CanSetRightAscensionRate", canSetRightAscensionRate.ToString());
                     return canSetRightAscensionRate;
                 }
@@ -1025,8 +1410,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSetTracking = false;
                     CheckConnected("CanSetTracking");
-                    bool canSetTracking = TelescopeHardware.CanSetTracking;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSetTracking = FirstMount.CanSetTracking;
                     LogMessage("CanSetTracking", canSetTracking.ToString());
                     return canSetTracking;
                 }
@@ -1047,8 +1434,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSlew = false;
                     CheckConnected("CanSlew");
-                    bool canSlew = TelescopeHardware.CanSlew;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSlew = FirstMount.CanSlew;
                     LogMessage("CanSlew", canSlew.ToString());
                     return canSlew;
                 }
@@ -1069,8 +1458,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSlewAltAz = false;
                     CheckConnected("CanSlewAltAz");
-                    bool canSlewAltAz = TelescopeHardware.CanSlewAltAz;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSlewAltAz = FirstMount.CanSlewAltAz;
                     LogMessage("CanSlewAltAz", canSlewAltAz.ToString());
                     return canSlewAltAz;
                 }
@@ -1091,8 +1482,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSlewAltAzAsync = false;
                     CheckConnected("CanSlewAltAzAsync");
-                    bool canSlewAltAzAsync = TelescopeHardware.CanSlewAltAzAsync;
+                    // bool canSlewAltAzAsync = TelescopeHardware.CanSlewAltAzAsync;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSlewAltAzAsync = FirstMount.CanSlewAltAzAsync;
                     LogMessage("CanSlewAltAzAsync", canSlewAltAzAsync.ToString());
                     return canSlewAltAzAsync;
                 }
@@ -1113,8 +1507,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSlewAsync = false;
                     CheckConnected("CanSlewAsync");
-                    bool canSlewAsync = TelescopeHardware.CanSlewAsync;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSlewAsync = FirstMount.CanSlewAsync;
                     LogMessage("CanSlewAsync", canSlewAsync.ToString());
                     return canSlewAsync;
                 }
@@ -1135,8 +1531,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSync = false;
                     CheckConnected("CanSync");
-                    bool canSync = TelescopeHardware.CanSync;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSync = FirstMount.CanSync;
                     LogMessage("CanSync", canSync.ToString());
                     return canSync;
                 }
@@ -1157,8 +1555,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canSyncAltAz = false;
                     CheckConnected("CanSyncAltAz");
-                    bool canSyncAltAz = TelescopeHardware.CanSyncAltAz;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canSyncAltAz = FirstMount.CanSyncAltAz;
                     LogMessage("CanSyncAltAz", canSyncAltAz.ToString());
                     return canSyncAltAz;
                 }
@@ -1179,8 +1579,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool canUnpark = false;
                     CheckConnected("CanUnpark");
-                    bool canUnpark = TelescopeHardware.CanUnpark;
+                    if (FirstMount != null && FirstMount.Connected)
+                        canUnpark = FirstMount.CanUnpark;
                     LogMessage("CanUnpark", canUnpark.ToString());
                     return canUnpark;
                 }
@@ -1202,8 +1604,25 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double declination = 90.00;  // At parking position, default value
+                    double azimuth = 0.00; 
                     CheckConnected("Declination");
-                    double declination = TelescopeHardware.Declination;
+                    // double declination = TelescopeHardware.Declination;
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        // MRXXX: DONE: Implement Coordinates Transformations
+                        // see also get_RightAscension
+                        azimuth = (FirstMount.SideOfPier == PierSide.pierEast) ? SecondMount.Azimuth - 90.0 : SecondMount.Azimuth + 90.0;
+                        azimuth = Range.Range360(azimuth);
+                        // Calculate vector = HA + DEC of the First mount....
+                        double[] vector = Coordinate.AltAz2HaDec(SecondMount.Altitude, azimuth, FirstMount.Declination);
+                        declination = vector[1];  // Declination
+                        // declination = SecondMount.Declination; // DONE implemented, not needed more
+                    }
+                    else if (FirstMount != null && FirstMount.Connected)
+                    {
+                        declination = FirstMount.Declination;
+                    }
                     LogMessage("Declination", declination.ToString());
                     return declination;
                 }
@@ -1224,8 +1643,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double declinationRate = 0.0;  // Default value
                     CheckConnected("DeclinationRate Get");
-                    double declinationRate = TelescopeHardware.DeclinationRate;
+                    // double declinationRate = TelescopeHardware.DeclinationRate;
+                    if (FirstMount != null && FirstMount.Connected)
+                        declinationRate = FirstMount.DeclinationRate;
                     LogMessage("DeclinationRate Get", declinationRate.ToString());
                     return declinationRate;
                 }
@@ -1241,7 +1663,9 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("DeclinationRate Set");
                     LogMessage("DeclinationRate Set", value.ToString());
-                    TelescopeHardware.DeclinationRate = value;
+                    // TelescopeHardware.DeclinationRate = value;
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.DeclinationRate = value;
                 }
                 catch (Exception ex)
                 {
@@ -1258,8 +1682,12 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                PierSide destinationSideOfPier = PierSide.pierEast;
                 CheckConnected("DestinationSideOfPier");
-                PierSide destinationSideOfPier = TelescopeHardware.DestinationSideOfPier(rightAscension, declination);
+                // PierSide destinationSideOfPier = TelescopeHardware.DestinationSideOfPier(rightAscension, declination);
+                // MRXXX: NONE: Implement Coordinates Transformations - not needed?
+                if (FirstMount != null && FirstMount.Connected)
+                    destinationSideOfPier = FirstMount.DestinationSideOfPier(rightAscension, declination);
                 LogMessage("DestinationSideOfPier", $"RA: {rightAscension}, Dec: {declination} - {destinationSideOfPier}.");
                 return destinationSideOfPier;
             }
@@ -1281,6 +1709,8 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("DeviceState");
 
+                    string msg = "";
+
                     // Create an array list to hold the IStateValue entries
                     List<IStateValue> deviceState = new List<IStateValue>();
 
@@ -1297,10 +1727,24 @@ namespace ASCOM.DoubleMount.Telescope
                     try { deviceState.Add(new StateValue(nameof(ITelescopeV4.Slewing), Slewing)); } catch { }
                     try { deviceState.Add(new StateValue(nameof(ITelescopeV4.Tracking), Tracking)); } catch { }
                     try { deviceState.Add(new StateValue(nameof(ITelescopeV4.UTCDate), UTCDate)); } catch { }
+                    // MRXXX: DONE: add all other properties not in ITelescopeV4
+                    try { deviceState.Add(new StateValue(nameof(secondMountIsActive), secondMountIsActive)); } catch { }
+                    // Actual date and time
                     try { deviceState.Add(new StateValue(DateTime.Now)); } catch { }
 
+                    var r = new StateValueCollection(deviceState);
+
+                    for (var index = 0; index < r.Count; index++)
+                    {
+                        var a = r[index];
+                        msg += $"{a.Name}-{a.Value}|";
+                    }
+
+                    LogMessage("DeviceState", msg);
+
                     // Return the overall device state
-                    return new StateValueCollection(deviceState);
+                    return r;
+
                 }
                 catch (Exception ex)
                 {
@@ -1319,8 +1763,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool doesRefraction = false;
                     CheckConnected("DoesRefraction Get");
-                    bool doesRefraction = TelescopeHardware.DoesRefraction;
+                    // bool doesRefraction = TelescopeHardware.DoesRefraction;
+                    if (FirstMount != null && FirstMount.Connected)
+                        doesRefraction = FirstMount.DoesRefraction;
                     LogMessage("DoesRefraction Get", doesRefraction.ToString());
                     return doesRefraction;
                 }
@@ -1336,7 +1783,9 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("DoesRefraction Get");
                     LogMessage("DoesRefraction Set", value.ToString());
-                    TelescopeHardware.DoesRefraction = value;
+                    // TelescopeHardware.DoesRefraction = value;
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.DoesRefraction = value;
                 }
                 catch (Exception ex)
                 {
@@ -1355,8 +1804,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    EquatorialCoordinateType equatorialSystem = EquatorialCoordinateType.equTopocentric;
                     CheckConnected("EquatorialSystem");
-                    EquatorialCoordinateType equatorialSystem = TelescopeHardware.EquatorialSystem;
+                    // EquatorialCoordinateType equatorialSystem = TelescopeHardware.EquatorialSystem;
+                    if (FirstMount != null && FirstMount.Connected) 
+                        equatorialSystem = FirstMount.EquatorialSystem;
                     LogMessage("EquatorialSystem", equatorialSystem.ToString());
                     return equatorialSystem;
                 }
@@ -1377,7 +1829,9 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("FindHome");
                 LogMessage("FindHome", $"Calling method.");
-                TelescopeHardware.FindHome();
+                // TelescopeHardware.FindHome();
+                if (FirstMount != null && FirstMount.Connected)
+                    FirstMount.FindHome();
                 LogMessage("FindHome", $"Completed.");
             }
             catch (Exception ex)
@@ -1396,8 +1850,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double focalLength = 1.0; // Default value
                     CheckConnected("FocalLength");
-                    double focalLength = TelescopeHardware.FocalLength;
+                    // double focalLength = TelescopeHardware.FocalLength;
+                    if (FirstMount != null && FirstMount.Connected)
+                        focalLength = FirstMount.FocalLength;
                     LogMessage("FocalLength", focalLength.ToString());
                     return focalLength;
                 }
@@ -1418,8 +1875,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double guideRateDeclination = 0.0; // Default value
                     CheckConnected("GuideRateDeclination Get");
-                    double guideRateDeclination = TelescopeHardware.GuideRateDeclination;
+                    // double guideRateDeclination = TelescopeHardware.GuideRateDeclination;
+                    if (FirstMount != null && FirstMount.Connected)
+                        guideRateDeclination = FirstMount.GuideRateDeclination;
                     LogMessage("GuideRateDeclination Get", guideRateDeclination.ToString());
                     return guideRateDeclination;
                 }
@@ -1435,7 +1895,9 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("GuideRateDeclination Set");
                     LogMessage("GuideRateDeclination Set", value.ToString());
-                    TelescopeHardware.GuideRateDeclination = value;
+                    // TelescopeHardware.GuideRateDeclination = value;
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.GuideRateDeclination = value;
                 }
                 catch (Exception ex)
                 {
@@ -1454,8 +1916,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double guideRateRightAscension = 0.0;  
                     CheckConnected("GuideRateRightAscension Get");
-                    double guideRateRightAscension = TelescopeHardware.GuideRateRightAscension;
+                    // double guideRateRightAscension = TelescopeHardware.GuideRateRightAscension;
+                    if (FirstMount != null && FirstMount.Connected)
+                        guideRateRightAscension = FirstMount.GuideRateRightAscension;
                     LogMessage("GuideRateRightAscension Get", guideRateRightAscension.ToString());
                     return guideRateRightAscension;
                 }
@@ -1471,7 +1936,9 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("GuideRateRightAscension Set");
                     LogMessage("GuideRateRightAscension Set", value.ToString());
-                    TelescopeHardware.GuideRateRightAscension = value;
+                    // TelescopeHardware.GuideRateRightAscension = value;
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.GuideRateRightAscension = value;
                 }
                 catch (Exception ex)
                 {
@@ -1490,8 +1957,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool isPulseGuiding = false;
                     CheckConnected("IsPulseGuiding");
-                    bool isPulseGuiding = TelescopeHardware.IsPulseGuiding;
+                    // bool isPulseGuiding = TelescopeHardware.IsPulseGuiding;
+                    if (FirstMount != null && FirstMount.Connected)
+                        isPulseGuiding = FirstMount.IsPulseGuiding;
                     LogMessage("IsPulseGuiding", isPulseGuiding.ToString());
                     return isPulseGuiding;
                 }
@@ -1514,7 +1984,9 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("MoveAxis");
                 LogMessage("MoveAxis", $"Calling method - Axis: {axis}, Rate: {rate}.");
-                TelescopeHardware.MoveAxis(axis, rate);
+                // TelescopeHardware.MoveAxis(axis, rate);
+                if (FirstMount != null && FirstMount.Connected)
+                    FirstMount.MoveAxis(axis, rate);
                 LogMessage("MoveAxis", $"Completed.");
             }
             catch (Exception ex)
@@ -1534,7 +2006,13 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("Park");
                 LogMessage("Park", $"Calling method.");
-                TelescopeHardware.Park();
+                // TelescopeHardware.Park();
+                // Park both mounts in oposite way how they were unparked! 
+                // Start with the SECOND mount, because it is on top of the FIRST mount and it can block the FIRST mount from parking if it is not parked first.
+                if (SecondMount != null && SecondMount.Connected)
+                    SecondMount.Park();
+                if (FirstMount != null && FirstMount.Connected)
+                    FirstMount.Park();
                 LogMessage("Park", $"Completed.");
             }
             catch (Exception ex)
@@ -1556,7 +2034,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("PulseGuide");
                 LogMessage("PulseGuide", $"Calling method.");
-                TelescopeHardware.PulseGuide(direction, duration);
+                // TelescopeHardware.PulseGuide(direction, duration);
+                // Perform pulse guiding ONLY on the First mount; or eventually:
+                // MRXXX: NONE: Implement Coordinates Transformations for PulseGuide??
+                if (FirstMount != null && FirstMount.Connected)
+                    FirstMount.PulseGuide(direction, duration);
                 LogMessage("PulseGuide", $"Completed.");
             }
             catch (Exception ex)
@@ -1576,8 +2058,34 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double rightAscension = SiderealTime - 6.0; // Default value, Parking position, 6 hours offset from Sidereal Time
+                    double azimuth = 0.00;
                     CheckConnected("RightAscension");
-                    double rightAscension = TelescopeHardware.RightAscension;
+                    // double rightAscension = TelescopeHardware.RightAscension;
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        // MRXXX: DONE: Implement Coordinates Transformations
+                        // see also get_Declination
+                        azimuth = (FirstMount.SideOfPier == PierSide.pierEast) ? SecondMount.Azimuth - 90.0 : SecondMount.Azimuth + 90.0;
+                        azimuth = Range.Range360(azimuth);
+                        // Calculate vector = HA + DEC of the First mount....
+                        double[] vector = Coordinate.AltAz2HaDec(SecondMount.Altitude, azimuth, FirstMount.Declination);
+                        // Calculate actual RA by adding HA of the first mount
+                        rightAscension = FirstMount.RightAscension - vector[0];
+                        rightAscension = Range.Range24(rightAscension);
+                        // rightAscension = SecondMount.RightAscension; // DONE implemented, not needed more
+                    }
+                    else if (FirstMount != null && FirstMount.Connected)
+                    {
+                        rightAscension = FirstMount.RightAscension;
+                    }
+
+                    // 0-24h values only!!
+                    if (rightAscension < 0.0)
+                        rightAscension += 24.0;
+                    if (rightAscension >= 24.0)
+                        rightAscension -= 24.0;
+
                     LogMessage("RightAscension", rightAscension.ToString());
                     return rightAscension;
                 }
@@ -1598,8 +2106,11 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double rightAscensionRate = 0.0;  // Default value
                     CheckConnected("RightAscensionRate Get");
-                    double rightAscensionRate = TelescopeHardware.RightAscensionRate;
+                    // double rightAscensionRate = TelescopeHardware.RightAscensionRate;
+                    if (FirstMount != null && FirstMount.Connected)
+                        rightAscensionRate = FirstMount.RightAscensionRate;
                     LogMessage("RightAscensionRate Get", rightAscensionRate.ToString());
                     return rightAscensionRate;
                 }
@@ -1615,7 +2126,9 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("RightAscensionRate Set");
                     LogMessage("RightAscensionRate Set", value.ToString());
-                    TelescopeHardware.RightAscensionRate = value;
+                    // TelescopeHardware.RightAscensionRate = value;
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.RightAscensionRate = value;
                 }
                 catch (Exception ex)
                 {
@@ -1634,7 +2147,9 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("SetPark");
                 LogMessage("SetPark", $"Calling method.");
-                TelescopeHardware.SetPark();
+                // TelescopeHardware.SetPark();
+                if (FirstMount != null && FirstMount.Connected)
+                    FirstMount.SetPark();
                 LogMessage("SetPark", $"Completed.");
             }
             catch (Exception ex)
@@ -1654,8 +2169,22 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    PierSide sideOfPier = PierSide.pierEast;
+                    PierSide sideOfPier2 = PierSide.pierEast;
                     CheckConnected("SideOfPier Get");
-                    PierSide sideOfPier = TelescopeHardware.SideOfPier;
+                    // PierSide sideOfPier = TelescopeHardware.SideOfPier;
+                    // MRXXX: NONE: Implement Coordinates Transformations
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                        sideOfPier2 = SecondMount.SideOfPier;
+                    else
+                        sideOfPier2 = PierSide.pierUnknown;
+                    if (FirstMount != null && FirstMount.Connected)
+                        sideOfPier = FirstMount.SideOfPier;
+                    else
+                        sideOfPier = PierSide.pierUnknown;
+                    LogMessage("SideOfPier Get", $"FirstMount: {sideOfPier}, SecondMount: {sideOfPier2}");
+                    // Return side of the pier of the 1st mount. 
+                    // Eventual meridian flip is initiated by position of 1st mount 
                     LogMessage("SideOfPier Get", sideOfPier.ToString());
                     return sideOfPier;
                 }
@@ -1671,7 +2200,12 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("SideOfPier Set");
                     LogMessage("SideOfPier Set", value.ToString());
-                    TelescopeHardware.SideOfPier = value;
+                    // TelescopeHardware.SideOfPier = value;
+                    // MRXXX: NONE: Implement Coordinates Transformations
+                    // MRXXX: TODO: Continue HERE
+                    // MRXXX: TODO: Implement Meridian flip on BOTH mounts; updating also coordinate transformation model!
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.SideOfPier = value;
                 }
                 catch (Exception ex)
                 {
@@ -1690,8 +2224,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double siderealTime = 0.0;  // Default value
                     CheckConnected("SiderealTime");
-                    double siderealTime = TelescopeHardware.SiderealTime;
+                    // double siderealTime = TelescopeHardware.SiderealTime;
+                    // BOTH mounts have the same sideral time => take from the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        siderealTime = FirstMount.SiderealTime;
                     LogMessage("SiderealTime", siderealTime.ToString());
                     return siderealTime;
                 }
@@ -1712,8 +2250,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double siteElevation = 0.0;
                     CheckConnected("SiteElevation Get");
-                    double siteElevation = TelescopeHardware.SiteElevation;
+                    // double siteElevation = TelescopeHardware.SiteElevation;
+                    // BOTH mounts are in the same site => take from the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        siteElevation = FirstMount.SiteElevation;
                     LogMessage("SiteElevation Get", siteElevation.ToString());
                     return siteElevation;
                 }
@@ -1729,7 +2271,10 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("SiteElevation Set");
                     LogMessage("SiteElevation Set", value.ToString());
-                    TelescopeHardware.SiteElevation = value;
+                    // TelescopeHardware.SiteElevation = value;
+                    // BOTH mounts are in the same site => update the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.SiteElevation = value;
                 }
                 catch (Exception ex)
                 {
@@ -1748,8 +2293,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double siteLatitude = 0.0;
                     CheckConnected("SiteLatitude Get");
-                    double siteLatitude = TelescopeHardware.SiteLatitude;
+                    // double siteLatitude = TelescopeHardware.SiteLatitude;
+                    // BOTH mounts are in the same site => take from the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        siteLatitude = FirstMount.SiteLatitude;
                     LogMessage("SiteLatitude Get", siteLatitude.ToString());
                     return siteLatitude;
                 }
@@ -1765,7 +2314,10 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("SiteLatitude Set");
                     LogMessage("SiteLatitude Set", value.ToString());
-                    TelescopeHardware.SiteLatitude = value;
+                    // TelescopeHardware.SiteLatitude = value;
+                    // BOTH mounts are in the same site => update the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.SiteLatitude = value;
                 }
                 catch (Exception ex)
                 {
@@ -1784,8 +2336,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    double siteLongitude = 0.0;
                     CheckConnected("SiteLongitude Get");
-                    double siteLongitude = TelescopeHardware.SiteLongitude;
+                    // double siteLongitude = TelescopeHardware.SiteLongitude;
+                    // BOTH mounts are in the same site => take from the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        siteLongitude = FirstMount.SiteLongitude;
                     LogMessage("SiteLongitude Get", siteLongitude.ToString());
                     return siteLongitude;
                 }
@@ -1801,7 +2357,10 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("SiteLongitude Set");
                     LogMessage("SiteLongitude Set", value.ToString());
-                    TelescopeHardware.SiteLongitude = value;
+                    // TelescopeHardware.SiteLongitude = value;
+                    // BOTH mounts are in the same site => update the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.SiteLongitude = value;
                 }
                 catch (Exception ex)
                 {
@@ -1820,8 +2379,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    short slewSettleTime = 5;
                     CheckConnected("SlewSettleTime Get");
-                    short slewSettleTime = TelescopeHardware.SlewSettleTime;
+                    // short slewSettleTime = TelescopeHardware.SlewSettleTime;
+                    // The settlement is needed only for the FIRST mount
+                    if (FirstMount != null && FirstMount.Connected)
+                        slewSettleTime = FirstMount.SlewSettleTime;
                     LogMessage("SlewSettleTime Get", slewSettleTime.ToString());
                     return slewSettleTime;
                 }
@@ -1837,7 +2400,10 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("SlewSettleTime Set");
                     LogMessage("SlewSettleTime Set", value.ToString());
-                    TelescopeHardware.SlewSettleTime = value;
+                    // TelescopeHardware.SlewSettleTime = value;
+                    // The settlement is needed only for the FIRST mount
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.SlewSettleTime = value;
                 }
                 catch (Exception ex)
                 {
@@ -1856,9 +2422,40 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                double local_HA = 0.00;  // local variable of Hour Angle - 0..24h
                 CheckConnected("SlewToAltAz");
                 LogMessage("SlewToAltAz", $"Calling method - Azimuth: {azimuth}, Altitude: {altitude}.");
-                TelescopeHardware.SlewToAltAz(azimuth, altitude);
+                // TelescopeHardware.SlewToAltAz(azimuth, altitude);
+                if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                {
+                    // MRXXX: DONE: Implement Coordinates Transformations
+                    // inverse transform see get_Azimuth, get_Altitude
+
+                    // Calculate back First Mount HA+DEC from the input Altitude and Azimuth
+                    // use FirstMount coordinates transform
+                    double[] vector = Coordinate.AltAz2HaDec(altitude, azimuth, FirstMount.SiteLatitude);
+
+                    // Calculate actual HA by adding HA of the first mount
+                    local_HA = vector[0] + FirstMount.RightAscension - FirstMount.SiderealTime;
+                    vector[0] = Range.Range24(local_HA);
+
+                    // Calculate back Second Mount HA and DEC from HA + DEC of the First mount....
+                    double[] vector2 = Coordinate.HaDec2AltAz(vector[0], vector[1], FirstMount.Declination);
+
+                    // correct HA of the Second Mount by 90 degrees depending on Pier Side
+                    vector2[1] = (FirstMount.SideOfPier == PierSide.pierEast) ? vector2[1] + 90.0 : vector2[1] - 90.0;
+                    vector2[1] = Range.Range360(vector2[1]);
+                    // vector2 is Altitide + Azimuth of the Second Mount
+
+                    // MRXXX: NONE: Stop tracking of the First Mount?
+                    // The tacking is stopped by client application ( NINA )
+                    LogMessage("SlewToAltAz", $"SecondMount to ALT: {vector2[0]}, AZ: {vector2[1]}.");
+                    SecondMount.SlewToAltAz(vector2[1], vector2[0]);
+
+                } else if (FirstMount != null && FirstMount.Connected)
+                {
+                    FirstMount.SlewToAltAz(azimuth, altitude);
+                }
                 LogMessage("SlewToAltAz", $"Completed.");
             }
             catch (Exception ex)
@@ -1880,9 +2477,42 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                double local_HA = 0.00;  // local variable of Hour Angle - 0..24h
                 CheckConnected("SlewToAltAzAsync");
                 LogMessage("SlewToAltAzAsync", $"Calling method - Azimuth: {azimuth}, Altitude: {altitude}.");
-                TelescopeHardware.SlewToAltAzAsync(azimuth, altitude);
+                // TelescopeHardware.SlewToAltAzAsync(azimuth, altitude);
+                if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                {
+                    // MRXXX: DONE: Implement Coordinates Transformations
+                    // inverse transform see get_Azimuth, get_Altitude
+                    // see also SlewToAltAz() method ( SAME code - re-use?? )
+
+                    // Calculate back First Mount HA+DEC from the input Altitude and Azimuth
+                    // use FirstMount coordinates transform
+                    double[] vector = Coordinate.AltAz2HaDec(altitude, azimuth, FirstMount.SiteLatitude);
+
+                    // Calculate actual HA by adding HA of the first mount
+                    local_HA = vector[0] + FirstMount.RightAscension - FirstMount.SiderealTime;
+                    vector[0] = Range.Range24(local_HA);
+
+                    // Calculate back Second Mount HA and DEC from HA + DEC of the First mount....
+                    double[] vector2 = Coordinate.HaDec2AltAz(vector[0], vector[1], FirstMount.Declination);
+
+                    // correct HA of the Second Mount by 90 degrees depending on Pier Side
+                    vector2[1] = (FirstMount.SideOfPier == PierSide.pierEast) ? vector2[1] + 90.0 : vector2[1] - 90.0;
+                    vector2[1] = Range.Range360(vector2[1]);
+                    // vector2 is Altitide + Azimuth of the Second Mount
+
+                    // MRXXX: NONE: Stop tracking of the First Mount?
+                    // The tacking is stopped by client application ( NINA )
+                    LogMessage("SlewToAltAzAsync", $"SecondMount to ALT: {vector2[0]}, AZ: {vector2[1]}.");
+                    SecondMount.SlewToAltAzAsync(vector2[1], vector2[0]);
+
+                }
+                else if (FirstMount != null && FirstMount.Connected)
+                {
+                    FirstMount.SlewToAltAzAsync(azimuth, altitude);
+                }
                 LogMessage("SlewToAltAzAsync", $"Completed.");
             }
             catch (Exception ex)
@@ -1901,9 +2531,43 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                double localRA = 0.00;   // local RA for calculations
                 CheckConnected("SlewToCoordinates");
                 LogMessage("SlewToCoordinates", $"Calling method - RightAscension: {rightAscension}, Declination: {declination}.");
-                TelescopeHardware.SlewToCoordinates(rightAscension, declination);
+
+                // Update the target
+                _targetRightAscension = rightAscension;
+                _targetDeclination = declination;
+
+                // TelescopeHardware.SlewToCoordinates(rightAscension, declination);
+                if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                {
+                    // MRXXX: DONE: Implement Coordinates Transformations
+                    // inverse transform see get_RightAscension, get_Declination
+
+                    // Calculate actual HA from RA by subtracting RA of the first mount
+                    localRA = FirstMount.RightAscension - rightAscension;
+                    localRA = Range.Range24(localRA);
+
+                    // Calculate HA + DEC of the Second from adjusted input RA+DEC ( HA, DEC ) 
+                    // Calculate back Second Mount HA and DEC from HA + DEC of the First mount....
+                    double[] vector = Coordinate.HaDec2AltAz(localRA, declination, FirstMount.Declination);
+
+                    // correct HA of the Second Mount by 90 degrees depending on Pier Side
+                    vector[1] = (FirstMount.SideOfPier == PierSide.pierEast) ? vector[1] + 90.0 : vector[1] - 90.0;
+                    vector[1] = Range.Range360(vector[1]);
+                    // vector is Altitide + Azimuth of the Second Mount
+
+                    LogMessage("SlewToCoordinates", $"SecondMount to ALT: {vector[0]}, AZ: {vector[1]}.");
+                    SecondMount.SlewToAltAz(vector[1], vector[0]);
+                    // SecondMount.SlewToCoordinates(rightAscension, declination); // DONE implemented, not needed more
+
+                }
+                else if (FirstMount != null && FirstMount.Connected)
+                {
+                    LogMessage("SlewToCoordinates", $"FirstMount to RA: {rightAscension}, DEC: {declination}.");
+                    FirstMount.SlewToCoordinates(rightAscension, declination);
+                }
                 LogMessage("SlewToCoordinates", $"Completed.");
             }
             catch (Exception ex)
@@ -1923,9 +2587,46 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                double localRA = 0.00;   // local RA for calculations
                 CheckConnected("SlewToCoordinatesAsync");
                 LogMessage("SlewToCoordinatesAsync", $"Calling method - RightAscension: {rightAscension}, Declination: {declination}.");
-                TelescopeHardware.SlewToCoordinatesAsync(rightAscension, declination);
+
+                // Update the target
+                _targetRightAscension = rightAscension;
+                _targetDeclination = declination;
+
+                // TelescopeHardware.SlewToCoordinatesAsync(rightAscension, declination);
+                if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                {
+                    // MRXXX: DONE: Implement Coordinates Transformations
+                    // inverse transform see get_RightAscension, get_Declination
+
+                    // Calculate actual HA from RA by subtracting RA of the first mount
+                    localRA = FirstMount.RightAscension - rightAscension;
+                    localRA = Range.Range24(localRA);
+                    // LogMessage("SlewToCoordinatesAsync", $"LocalRA: {localRA} .");
+
+                    // Calculate HA + DEC of the Second from adjusted input RA+DEC ( HA, DEC ) 
+                    // Calculate back Second Mount HA and DEC from HA + DEC of the First mount....
+                    double[] vector = Coordinate.HaDec2AltAz(localRA, declination, FirstMount.Declination);
+                    // LogMessage("SlewToCoordinatesAsync", $"HaDec2AltAz(,,{FirstMount.Declination}) returned vector[0,1]: {vector[0]}, {vector[1]} .");
+
+                    // correct HA of the Second Mount by 90 degrees depending on Pier Side
+                    vector[1] = (FirstMount.SideOfPier == PierSide.pierEast) ? vector[1] + 90.0 : vector[1] - 90.0;
+                    vector[1] = Range.Range360(vector[1]);
+                    // vector is Altitide + Azimuth of the Second Mount
+                    // LogMessage("SlewToCoordinatesAsync", $"vector adjusted by side of pier {FirstMount.SideOfPier} to vector[0,1]: {vector[0]}, {vector[1]} .");
+
+                    LogMessage("SlewToCoordinatesAsync", $"SecondMount to ALT: {vector[0]}, AZ: {vector[1]}.");
+                    SecondMount.SlewToAltAzAsync(vector[1], vector[0]);
+                    // SecondMount.SlewToCoordinatesAsync(rightAscension, declination); // DONE implemented, not needed more
+
+                }
+                else if (FirstMount != null && FirstMount.Connected)
+                {
+                    LogMessage("SlewToCoordinatesAsync", $"FirstMount to RA: {rightAscension}, DEC: {declination}.");
+                    FirstMount.SlewToCoordinatesAsync(rightAscension, declination);
+                }
                 LogMessage("SlewToCoordinatesAsync", $"Completed.");
             }
             catch (Exception ex)
@@ -1944,9 +2645,13 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                // MRXXX: NONE: Implement Coordinates Transformations
                 CheckConnected("SlewToTarget");
                 LogMessage("SlewToTarget", $"Calling method.");
-                TelescopeHardware.SlewToTarget();
+                if (double.IsNaN(_targetRightAscension) || double.IsNaN(_targetDeclination))
+                    return;
+                SlewToCoordinates(_targetRightAscension, _targetDeclination);
+                // TelescopeHardware.SlewToTarget();
                 LogMessage("SlewToTarget", $"Completed.");
             }
             catch (Exception ex)
@@ -1966,9 +2671,13 @@ namespace ASCOM.DoubleMount.Telescope
         {
             try
             {
+                // MRXXX: NONE: Implement Coordinates Transformations
                 CheckConnected("SlewToTargetAsync");
                 LogMessage("SlewToTargetAsync", $"Calling method.");
-                TelescopeHardware.SlewToTargetAsync();
+                if (double.IsNaN(_targetRightAscension) || double.IsNaN(_targetDeclination))
+                    return;
+                SlewToCoordinatesAsync(_targetRightAscension, _targetDeclination);
+                // TelescopeHardware.SlewToTargetAsync();
                 LogMessage("SlewToTargetAsync", $"Completed.");
             }
             catch (Exception ex)
@@ -1988,8 +2697,18 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool slewing = false;
                     CheckConnected("Slewing");
-                    bool slewing = TelescopeHardware.Slewing;
+                    // bool slewing = TelescopeHardware.Slewing;
+                    // MRXXX: DONE: Double mount is slewing when any connected mount is slewing
+                    if (FirstMount != null && FirstMount.Connected)
+                    {
+                        slewing = slewing || FirstMount.Slewing;
+                    }
+                    if (secondMountIsActive && SecondMount != null && SecondMount.Connected)
+                    {
+                        slewing = slewing || SecondMount.Slewing;
+                    }
                     LogMessage("Slewing", slewing.ToString());
                     return slewing;
                 }
@@ -2010,7 +2729,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("SyncToAltAz");
                 LogMessage("SyncToAltAz", $"Calling method - Azimuth: {azimuth}, Altitude: {altitude}.");
-                TelescopeHardware.SyncToAltAz(azimuth, altitude);
+                // TelescopeHardware.SyncToAltAz(azimuth, altitude);
+                // MRXXX: NONE: update internal model after Slew and Center
+                if (!secondMountIsActive && FirstMount != null && FirstMount.Connected)
+                    FirstMount.SyncToAltAz(azimuth, altitude);
                 LogMessage("SyncToAltAz", $"Completed.");
             }
             catch (Exception ex)
@@ -2029,7 +2751,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("SyncToCoordinates");
                 LogMessage("SyncToCoordinates", $"Calling method - RightAscension: {rightAscension}, Declination: {declination}.");
-                TelescopeHardware.SyncToCoordinates(rightAscension, declination);
+                // TelescopeHardware.SyncToCoordinates(rightAscension, declination);
+                _targetRightAscension = rightAscension;
+                _targetDeclination = declination;
+                // MRXXX: NONE: update internal model after Slew and Center
+                if (!secondMountIsActive && FirstMount != null && FirstMount.Connected)
+                    FirstMount.SyncToCoordinates(rightAscension, declination);
                 LogMessage("SyncToCoordinates", $"Completed.");
             }
             catch (Exception ex)
@@ -2048,7 +2775,10 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("SyncToTarget");
                 LogMessage("SyncToTarget", $"Calling method.");
-                TelescopeHardware.SyncToTarget();
+                // TelescopeHardware.SyncToTarget();
+                // MRXXX: NONE: update internal model after Slew and Center
+                if (!secondMountIsActive && FirstMount != null && FirstMount.Connected)
+                    FirstMount.SyncToTarget();
                 LogMessage("SyncToTarget", $"Completed.");
             }
             catch (Exception ex)
@@ -2067,10 +2797,15 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    // MRXXX: NONE: Implement Coordinates Transformations
                     CheckConnected("TargetDeclination Get");
-                    double targetDeclination = TelescopeHardware.TargetDeclination;
-                    LogMessage("TargetDeclination Get", targetDeclination.ToString());
-                    return targetDeclination;
+                    // double targetDeclination = TelescopeHardware.TargetDeclination;
+                    if (double.IsNaN(_targetDeclination)) return 90.0; // Default value, Parking position
+                    if (FirstMount == null || !FirstMount.Connected) return 90.0;
+
+                    // return value of the Target Declination
+                    LogMessage("TargetDeclination Get", _targetDeclination.ToString());
+                    return _targetDeclination;
                 }
                 catch (Exception ex)
                 {
@@ -2083,8 +2818,17 @@ namespace ASCOM.DoubleMount.Telescope
                 try
                 {
                     CheckConnected("TargetDeclination Set");
-                    LogMessage("TargetDeclination Set", value.ToString());
-                    TelescopeHardware.TargetDeclination = value;
+                    if (double.IsNaN(value)) return;
+                    if (FirstMount == null || !FirstMount.Connected) return;
+                    // Chek if we are almost there :-)
+                    if (!double.IsNaN(_targetDeclination) &&
+                        (_targetDeclination - value) * (_targetDeclination - value) < 1e-6) return;
+                    if (FirstMount == null || !FirstMount.Connected) return;
+
+                    // Set the TargetDeclination
+                    _targetDeclination = Range.Range90(value);
+                    LogMessage("TargetDeclination Set", _targetDeclination.ToString());
+                    // TelescopeHardware.TargetDeclination = value;
                 }
                 catch (Exception ex)
                 {
@@ -2103,10 +2847,18 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    // MRXXX: NONE: Implement Coordinates Transformations
+                    // Default value, Parking position, 6 hours before meridian
+                    // 0-24h values only!!
+                    double targetRightAscension = Range.Range24(SiderealTime - 6.0); 
                     CheckConnected("TargetRightAscension Get");
-                    double targetRightAscension = TelescopeHardware.TargetRightAscension;
-                    LogMessage("TargetRightAscension Get", targetRightAscension.ToString());
-                    return targetRightAscension;
+                    // double targetRightAscension = TelescopeHardware.TargetRightAscension;
+                    if (double.IsNaN(_targetRightAscension)) return targetRightAscension;
+                    if (FirstMount == null || !FirstMount.Connected) return targetRightAscension;
+
+                    // return value of the Target RA
+                    LogMessage("TargetRightAscension Get", _targetRightAscension.ToString());
+                    return _targetRightAscension;
                 }
                 catch (Exception ex)
                 {
@@ -2119,8 +2871,18 @@ namespace ASCOM.DoubleMount.Telescope
                 try
                 {
                     CheckConnected("TargetRightAscension Set");
-                    LogMessage("TargetRightAscension Set", value.ToString());
-                    TelescopeHardware.TargetRightAscension = value;
+                    if (double.IsNaN(value)) return;
+                    if (FirstMount == null || !FirstMount.Connected) return;
+                    // Chek if we are almost there :-)
+                    if (!double.IsNaN(_targetRightAscension) &&
+                        (_targetRightAscension - value) * (_targetRightAscension - value) < 1e-6) 
+                        return;
+                    if (FirstMount == null || !FirstMount.Connected) return;
+
+                    // Set the TargetRightAscension
+                    _targetRightAscension = Range.Range24(value);
+                    LogMessage("TargetRightAscension Set", _targetRightAscension.ToString());
+                    // TelescopeHardware.TargetRightAscension = value;
                 }
                 catch (Exception ex)
                 {
@@ -2139,8 +2901,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    bool tracking = false; // Default value
                     CheckConnected("Tracking Get");
-                    bool tracking = TelescopeHardware.Tracking;
+                    // bool tracking = TelescopeHardware.Tracking;
+                    // Only 1st mount is tracking
+                    if (FirstMount != null && FirstMount.Connected)
+                        tracking = FirstMount.Tracking;
                     LogMessage("Tracking Get", tracking.ToString());
                     return tracking;
                 }
@@ -2156,7 +2922,10 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("Tracking Set");
                     LogMessage("Tracking Set", value.ToString());
-                    TelescopeHardware.Tracking = value;
+                    // TelescopeHardware.Tracking = value;
+                    // Only 1st mount is tracking
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.Tracking = value;
                 }
                 catch (Exception ex)
                 {
@@ -2175,8 +2944,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    DriveRates trackingRate = DriveRates.driveSidereal; // Default value
                     CheckConnected("TrackingRate Get");
-                    DriveRates trackingRate = TelescopeHardware.TrackingRate;
+                    // DriveRates trackingRate = TelescopeHardware.TrackingRate;
+                    // Only 1st mount is tracking
+                    if (FirstMount != null && FirstMount.Connected)
+                        trackingRate = FirstMount.TrackingRate;
                     LogMessage("TrackingRate Get", trackingRate.ToString());
                     return trackingRate;
                 }
@@ -2192,7 +2965,10 @@ namespace ASCOM.DoubleMount.Telescope
                 {
                     CheckConnected("TrackingRate Set");
                     LogMessage("TrackingRate Set", value.ToString());
-                    TelescopeHardware.TrackingRate = value;
+                    // TelescopeHardware.TrackingRate = value;
+                    // Only 1st mount is tracking
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.TrackingRate = value;
                 }
                 catch (Exception ex)
                 {
@@ -2212,8 +2988,21 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    TrackingRates trackingRates = null;  // return variable of the right type :-)
+
                     CheckConnected("TrackingRates");
-                    ITrackingRates trackingRates = TelescopeHardware.TrackingRates;
+                    // ITrackingRates trackingRates = TelescopeHardware.TrackingRates;
+
+                    // MRXXX: DONE: Implemented TrackingRates typing craziness!!!
+                    if (FirstMount != null && FirstMount.Connected && firstMountTrackingRates == null)
+                        firstMountTrackingRates = new TrackingRates(FirstMount.TrackingRates);
+
+                    // Take first mount tracking rates if available, otherwise only simple version with one item Sideral Rate
+                    if (firstMountTrackingRates != null)
+                        trackingRates = firstMountTrackingRates;
+                    else
+                        trackingRates = simpleTrackingRates;
+
                     LogMessage("TrackingRates", trackingRates.ToString());
                     return trackingRates;
                 }
@@ -2234,8 +3023,12 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 try
                 {
+                    DateTime utcDate = DateTime.UtcNow; // Default value
                     CheckConnected("UTCDate Get");
-                    DateTime utcDate = TelescopeHardware.UTCDate;
+                    // DateTime utcDate = TelescopeHardware.UTCDate;
+                    // BOTH mounts have the same UTC date/time => take from the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        utcDate = FirstMount.UTCDate;
                     LogMessage("UTCDate Get", utcDate.ToString());
                     return utcDate;
                 }
@@ -2250,13 +3043,18 @@ namespace ASCOM.DoubleMount.Telescope
                 try
                 {
                     CheckConnected("UTCDate Set");
-                    LogMessage("UTCDate Set", value.ToString());
-                    TelescopeHardware.UTCDate = value;
+                    LogMessage("UTCDate Set!? ", value.ToString());
+                    // TelescopeHardware.UTCDate = value;
+                    // BOTH mounts have the same UTC date/time => set on the first mount only
+                    if (FirstMount != null && FirstMount.Connected)
+                        FirstMount.UTCDate = value;
                 }
                 catch (Exception ex)
                 {
                     LogMessage("UTCDate Set", $"Threw an exception: \r\n{ex}");
-                    throw;
+                    // throw;
+                    // MRXXX: no exception when UCT date is not set... 
+                    return;
                 }
             }
         }
@@ -2271,7 +3069,13 @@ namespace ASCOM.DoubleMount.Telescope
             {
                 CheckConnected("Unpark");
                 LogMessage("Unpark", $"Calling method.");
-                TelescopeHardware.Unpark();
+                // TelescopeHardware.Unpark();
+                // Unpart the first mount and set active the first mount only
+                if (FirstMount != null && FirstMount.Connected)
+                {
+                    FirstMount.Unpark();
+                    secondMountIsActive = false;
+                }
                 LogMessage("Unpark", $"Completed.");
             }
             catch (Exception ex)
@@ -2322,13 +3126,390 @@ namespace ASCOM.DoubleMount.Telescope
         /// </summary>
         private void SetTraceState()
         {
-            using (Profile driverProfile = new Profile())
+            // Take the trace state from the shared hardware log and set the driver's trace logger accordingly
+            tl.Enabled = TelescopeHardware.tl.Enabled;
+        }
+
+        private void UpdateProfile(bool updateDriverProfile, bool updateMountProfiles)
+        {
+            bool firstMountUpdated = false;
+            if (!updateDriverProfile && !updateMountProfiles) return;
+
+            if (updateDriverProfile || string.IsNullOrEmpty(Latitude) || string.IsNullOrEmpty(Longitude))
             {
-                driverProfile.DeviceType = "Telescope";
-                tl.Enabled = Convert.ToBoolean(driverProfile.GetValue(DriverProgId, TelescopeHardware.traceStateProfileName, string.Empty, TelescopeHardware.traceStateDefault));
+                if (FirstMount == null || !ConnectMount(1) || !FirstMount.Connected)
+                {
+                    LogMessage("Telescope.UpdateProfile", $"Cannot connect to the First mount => cannot update profile values.");
+                    return;
+                }
+
+                double lat = FirstMount.SiteLatitude;
+                double lon = FirstMount.SiteLongitude;
+                if (lat < 0)
+                    Latitude = lat.ToString() + "S";
+                else
+                    Latitude = lat.ToString() + "N";
+                if (lon < 0)
+                    Longitude = lon.ToString() + "W";
+                else
+                    Longitude = lon.ToString() + "E";
+                profileValues.Latitude = Latitude;
+                profileValues.Longitude = Longitude;
+                firstMountUpdated = true;
+                LogMessage("Telescope.UpdateProfile", $"Updated driver profile values {Latitude}, {Longitude}");
+            }
+
+            if (updateMountProfiles && !firstMountUpdated)
+            {
+                if (FirstMount == null || !ConnectMount(1) || !FirstMount.Connected)
+                {
+                    LogMessage("Telescope.UpdateProfile", $"Cannot connect to the First mount => cannot update profile values.");
+                    return;
+                }
+
+                FirstMount.SiteLatitude = ParseGeographic(Latitude);
+                FirstMount.SiteLongitude = ParseGeographic(Longitude);
+                firstMountUpdated = true;
+                LogMessage("Telescope.UpdateProfile", $"Updated first mount profile values {FirstMount.SiteLatitude}, {FirstMount.SiteLongitude}");
+            }
+
+            if (updateMountProfiles && SecondMount != null)
+            {
+                if (!ConnectMount(2) || !SecondMount.Connected)
+                {
+                    LogMessage("Telescope.UpdateProfile", $"Cannot connect to the Second mount => cannot update profile values.");
+                    return;
+                }
+                SecondMount.SiteLatitude = ParseGeographic("89.99972N");  // MRXXX NORTH POLE trick!
+                SecondMount.SiteLongitude = ParseGeographic(Longitude);
+                LogMessage("Telescope.UpdateProfile", $"Updated second mount profile values {SecondMount.SiteLatitude}, {SecondMount.SiteLongitude}");
+            }
+
+            // Save updated values to Telescope profile...
+            profileValues.Save();
+            LogMessage("Telescope.UpdateProfile", $"Saved driver profile values.");
+
+        }
+
+        private bool ConnectMount(int ID)
+        {
+            ASCOM.DriverAccess.Telescope mount = null;
+            if (ID == 1)
+                mount = FirstMount;
+            else if (ID == 2)
+                mount = SecondMount;
+            else
+                return false;
+            if (mount == null)
+            {
+                LogMessage("Telescope.ConnectMount", $"Cannot connect to the mount {ID}");
+                return false;
+            }
+            if (!mount.Connected)
+                mount.Connected = true;
+            if (!mount.Connected)
+            {
+                LogMessage("Telescope.ConnectMount", $"Cannot connect to the mount {ID}");
+                return false;
+            }
+            LogMessage("Telescope.ConnectMount", $"Connected to the mount {ID}, Name: {mount.Description}");
+            return true;
+        }
+
+        private double ParseGeographic(string coordinate)
+        {
+            if (string.IsNullOrEmpty(coordinate))
+                return 0.00;
+            if (coordinate.EndsWith("N", StringComparison.OrdinalIgnoreCase) || coordinate.EndsWith("E", StringComparison.OrdinalIgnoreCase))
+                return double.Parse(coordinate.Substring(0, coordinate.Length - 1));
+            else if (coordinate.EndsWith("S", StringComparison.OrdinalIgnoreCase) || coordinate.EndsWith("W", StringComparison.OrdinalIgnoreCase))
+                return -double.Parse(coordinate.Substring(0, coordinate.Length - 1));
+            else
+                return double.Parse(coordinate);
+        }
+
+        private bool ActivateSecondMount(bool value)
+        {
+            if (secondMountIsActive == value) return true;
+
+            if (value)
+            {
+                // First mount must be connected and tracking
+                if (FirstMount == null || !FirstMount.Connected)
+                {
+                    LogMessage("ActivateSecondMount", $"Cannot connect to the First mount => cannot activate second mount.");
+                    return false;
+                }
+
+                // Unpark ( if needed ) and start tracking the first mount
+                if (FirstMount.AtPark)
+                    FirstMount.Unpark();
+                FirstMount.Tracking = true;
+
+                // Second mount must be connected
+                if (SecondMount == null || !SecondMount.Connected)
+                {
+                    LogMessage("ActivateSecondMount", $"Cannot connect to the Second mount => cannot activate second mount.");
+                    return false;
+                }
+
+                // Unpark ( if needed ) and stop tracking the second mount
+                if (SecondMount.AtPark)
+                    SecondMount.Unpark();
+                SecondMount.Tracking = false;
+
+                // set the second mount as "asctive" so that the driver knows to use it for all subsequent commands
+                secondMountIsActive = true;
+            }
+            else
+            {
+                // Park the second mount if connected and stop tracking 
+                if (SecondMount != null && SecondMount.Connected)
+                {
+                    SecondMount.Tracking = false;
+                    SecondMount.Park();
+                }
+                secondMountIsActive = false;
+            }
+            return true;
+        }
+
+        private ArrayList AddActionPrefix(string prefix, ArrayList supportedActions)
+        {
+            ArrayList actions = new ArrayList();
+            foreach (var action in supportedActions)
+                actions.Add(string.Concat(prefix, action));
+            return actions;
+        }
+
+        // MRXXX: DONE: Mozaic Move-Shot-Move implementation
+        private bool GoToNextMozaic(int stepAzimuth, int stepAltitude)
+        {
+            int nextPosition;
+            double targetAz;
+            double targetAlt;
+            double rotationAngle;
+            int posX;
+            int posY;
+
+            // Basic safety checks
+            if (!secondMountIsActive || SecondMount == null || !SecondMount.Connected)
+                return false;
+
+            // If there are no coverage data; mozaic is still NOT yet initialized
+            if (MozaicCovered == null)
+                MozaicInitialized = false;
+
+            if (MozaicInitialized == false)
+                InitializeMozaic();
+
+            if (MozaicCovered == null || MozaicInitialized == false)
+                return false;     // Cannot Initialize Mozaic
+
+            // Calculate next position INDEX
+            nextPosition = CalculateNext(stepAzimuth, stepAltitude);
+            // when no need to move - mount mozaic was just initialized
+            if (nextPosition == MozaicPosition)
+                return false;          // NOT moved
+
+            // Mark current position as covered
+            if (MozaicInitialized && MozaicCovered != null)
+                MozaicCovered[MozaicPosition] = true;
+
+            LogMessage("GoToNextMozaic", $"MozaicPosition: {MozaicPosition}, NextPosition {nextPosition}");
+
+            MozaicPosition = nextPosition;
+
+            // Calculate X, Y index of current position
+            posX = MozaicPosition % (2 * MozaicSteps[0] + 3);
+            posY = MozaicPosition / (2 * MozaicSteps[0] + 3);
+
+            // relative shift from the Mozaic Center
+            posX -= (MozaicSteps[0] + 1);
+            posY -= (MozaicSteps[1] + 1);
+
+            LogMessage("GoToNextMozaic", $"PosX: {posX}, PosY: {posY}");
+
+            // Start with MozaicCenter (AZ,Alt)
+            targetAz = MozaicCenter[0];   // stored as AZ
+            targetAlt = MozaicCenter[1];  // stored as Alt
+
+            if (MozaicSteps[0] <= 0) rotationAngle = 0.00;
+            else rotationAngle = (MozaicCenter[0] - MozaicCorner[0]) / MozaicSteps[0];
+            targetAz += posX * rotationAngle;
+
+            if (MozaicSteps[1] <= 0) rotationAngle = 0.00;
+            else rotationAngle = (MozaicCenter[1] - MozaicCorner[1]) / MozaicSteps[1];
+            targetAlt += posY * rotationAngle;
+
+            LogMessage("GoToNextMozaic", $"TargetAz: {targetAz}, TargetALT: {targetAlt}");
+
+            try
+            {
+                // Use async slew to avoid blocking; adjust order Azimuth, Altitude
+                SecondMount.SlewToAltAzAsync(targetAz, targetAlt);
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
+        // MRXXX: DONE: Initialize Mozaic data: MozaicCovered[], MozaicPosition, MozaicInitialized
+        private void InitializeMozaic()
+        {
+            int total;
+            int i;
+            try
+            {
+                // Ensure sensible step counts
+                if (MozaicSteps == null || MozaicSteps.Length < 2)
+                    MozaicSteps = new int[] { 0, 0 };
+
+                if (MozaicSteps[0] < 0) MozaicSteps[0] = 0;
+                if (MozaicSteps[1] < 0) MozaicSteps[1] = 0;
+
+                total = ( 2 * MozaicSteps[0] + 3) * ( 2 * MozaicSteps[1] + 3);
+
+                // Allocate coverage array and mark all as not covered
+                if (MozaicCovered == null || MozaicCovered.Length < total)
+                    MozaicCovered = new bool[total];
+
+                for (i = 0; i < total; i++)
+                    MozaicCovered[i] = false;
+
+                // Fill border of the MozaicCovered with "true"
+                for (i = 0; i < 2 * MozaicSteps[0] + 3; i++)
+                {
+                    MozaicCovered[i] = true;
+                    MozaicCovered[total - i - 1] = true;
+                }
+                for (i = 2 * MozaicSteps[0] + 3; i < total; i += 2 * MozaicSteps[0] + 3)
+                {
+                    MozaicCovered[i - 1] = true;
+                    MozaicCovered[i] = true;
+                }
+
+                // Set current position if not set yet
+                if (MozaicPosition < 0 || MozaicPosition >= total || MozaicCovered[MozaicPosition])
+                    MozaicPosition = 2 * MozaicSteps[0] + 4;
+                MozaicCovered[MozaicPosition] = false;
+
+                // Successfully initialized!
+                MozaicInitialized = true;
+                LogMessage("InitializeMozaic", $"Initialized mosaic: Steps {2*MozaicSteps[0]+1}x{2*MozaicSteps[1]+1}, total {total}");
+            }
+            catch (Exception ex)
+            {
+                MozaicCovered = null;
+                MozaicInitialized = false;
+                LogMessage("InitializeMozaic", $"Initialization failed: {ex}");
+            }
+        }
+
+        // Finds the next uncovered mosaic cell and updates MozaicPosition.
+        // stepAzimuth/stepAltitude are currently unused by this simple strategy but kept for future logic.
+        private int CalculateNext(int stepAzimuth, int stepAltitude)
+        {
+            bool initializationNeeded = false;
+            int step = 0;
+
+            try
+            {
+                if (MozaicInitialized)
+                {
+                    if (stepAltitude == 0) step = 1;                 // Go RA++
+                    else step = 2 * MozaicSteps[0] + 3;              // Go DEC++
+
+                    if (MozaicCovered[MozaicPosition + step])
+                        step = -step;                                // Go OPOSITE ( same direction )
+
+                    if (MozaicCovered[MozaicPosition + step])
+                    {
+                        if (stepAltitude != 0) step = 1;             // Go RA++ ( other direction ) 
+                        else step = 2 * MozaicSteps[0] + 3;          // Go DEC++ ( other direction )
+                    }
+
+                    if (MozaicCovered[MozaicPosition + step])
+                        step = -step;                                // Go OPOSITE ( same direction )
+
+                    if (MozaicCovered[MozaicPosition + step])
+                        initializationNeeded = true;                 // All 4 directions are already COVERED - restart mozaic!
+
+                }
+
+                if (!MozaicInitialized)
+                    initializationNeeded = true;                     // Reastart mozaic when not initialized already
+
+            }
+            catch
+            {
+                initializationNeeded = true;                         // Restart mozaic in case of errors
+            }
+
+            if (initializationNeeded)
+            {
+                // Reasrt the mozaic
+                InitializeMozaic();
+                step = 0;                                            // Stay at the current position!
+            }
+
+            // Return calculated NEXT posiotion ( NOT move )
+            return MozaicPosition + step;
+
+        }
+
+
         #endregion
     }
+
+
+    // MRXXX: NONE Checked if needed to implement IDisposable for TelescopeDevice class to ensure proper cleanup of resources.
+    /*
+    class TelescopeDevice : IDisposable
+    {
+        public string Id;
+        public string Name;
+        private ASCOM.DriverAccess.Telescope driver;
+        private bool disposedValue;
+
+        public TelescopeDevice(string id, string name)
+        {
+            Id = id;
+            Name = name;
+            driver = null;
+        }
+
+        ~TelescopeDevice()
+        {
+             // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
+             Dispose(disposing: false);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (!disposedValue)
+            {
+                if (disposing)
+                {
+                    // Dispose managed state (managed objects = driver)
+                    driver?.Dispose();
+                }
+
+                Id = null;
+                Name = null;
+                driver = null;
+                disposedValue = true;
+            }
+        }
+
+        public void Dispose()
+        {
+            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
+            Dispose(disposing: true);
+        }
+    }
+    */
+
 }
